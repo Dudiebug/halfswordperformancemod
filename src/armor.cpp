@@ -88,6 +88,10 @@ bool ArmorFixes::Prepare() {
     HSP_LOG("armour: SetVisibleInRayTracing %s, VisibilityBasedAnimTickOption %s, skeleton mesh %s",
             rtParam_.empty() ? "MISSING" : rtParam_.c_str(), tickOptOk_ ? "ok" : "MISSING", followersOk ? "ok" : "MISSING");
     followersOk_ = followersOk;
+    skelClass_ = skel;
+    if (UClass* actor = FindClass("Actor")) components_ = PreparedCall(actor, "K2_GetComponentsByClass", {"ComponentClass", "ReturnValue"});
+    uroOk_ = skel && components_.valid() && FindProperty(skel, "bEnableUpdateRateOptimizations");
+    HSP_LOG("armour: update rate optimisation switch %s", uroOk_ ? "ok" : "MISSING");
     return !unusable_;
 }
 
@@ -166,6 +170,31 @@ void ArmorFixes::FixBody(UObject* body, Body& rec) {
 
 // SK_Skeleton. Only when the mesh copies the body's pose the way armour does:
 // a CopyPose anim blueprint, attached to the body at its root with no offset. Anything else is logged and left alone.
+// Tight body bounds let the engine's update rate optimisation (URO) run: it is kept per actor and the 1000x bounds
+// pinned it to every frame. Once it skips frames, the head and the dismembered parts (ABP_CopyPose, copying the body
+// bone by bone) copy a pose that is out of date, and a dismembered corpse's head floats off its neck. So while the
+// body's bounds are this mod's, every skeletal mesh on the fighter updates every frame, as it did with the game's
+// bounds. Parts added later (dismemberment) are caught on the next pass. Put back when the bounds are.
+void ArmorFixes::FixUro(UObject* fighter, Body& rec) {
+    const bool want = active_ && s_.bodyBounds && uroOk_ && rec.scale > 0;
+    if (want) {
+        components_.put<UClass*>(0, skelClass_);
+        if (!components_.invoke(fighter)) return;
+        const TArrayRaw a = components_.take<TArrayRaw>(1);
+        if (!a.data || a.num <= 0 || a.num > 4096) return;
+        const std::vector<UObject*> meshes(a.data, a.data + a.num);
+        for (UObject* m : meshes) {
+            bool on = false;
+            if (!Alive(m) || !GetBool(m, "bEnableUpdateRateOptimizations", on) || !on) continue;
+            if (SetBool(m, "bEnableUpdateRateOptimizations", false)) rec.uro.emplace_back(m, ObjectIndex(m));
+        }
+        return;
+    }
+    for (const auto& [m, index] : rec.uro)
+        if (ObjectAt(index) == m && Alive(m)) SetBool(m, "bEnableUpdateRateOptimizations", true);
+    rec.uro.clear();
+}
+
 void ArmorFixes::FixFollower(UObject* fighter, UObject* body, Body& rec) {
     UObject* const* field = Field<UObject*>(fighter, kFollower);
     UObject* m = field ? *field : nullptr;
@@ -259,7 +288,9 @@ void ArmorFixes::Pass(UObject* gameMode) {
             brec.mesh = body;
             FixBody(body, brec);
             FixFollower(w, body, brec);
+            FixUro(w, brec);
             n.bodyBounds += brec.scale > 0;
+            n.uroOff += int(brec.uro.size());
             n.headLeader += brec.follower != nullptr;
             bodies[w] = brec;
         }

@@ -1,12 +1,16 @@
 #include "corpses.h"
 #include "log.h"
 #include <algorithm>
+#include <cstdio>
 
 namespace hsp {
 using namespace ue;
 
 namespace {
 constexpr int kStillPasses = 4;   // 1 s of passes with nothing changing
+// A corpse that is still ticking says why at 10, 30 and 60 s (passes are 250 ms), at most kMaxLogs lines a level.
+constexpr int kLogAtPasses[] = {40, 120, 240};
+constexpr int kMaxLogs = 30;
 struct TArrayRaw { UObject** data; int32_t num, max; };
 const char* const kWatched[] = {"Health", "Temperature", "Bleeding", "Consciousness", "Volume Gurgling", "All Body Tonus"};
 constexpr int kWatchedCount = int(sizeof kWatched / sizeof kWatched[0]);
@@ -30,6 +34,7 @@ bool CorpseFixes::Prepare() {
         prepared_ = unusable_ = false;
         off_.clear();
         watch_.clear();
+        logged_ = 0;
     }
     if (prepared_) return !unusable_;
     willie_ = FindClass("Willie_BP_C");
@@ -53,7 +58,12 @@ bool CorpseFixes::Prepare() {
                       FindProperty(FindFunction(actor, "SetActorTickEnabled"), "bEnabled") && FindFunction(actor, "IsActorTickEnabled") &&
                       timeline && FindFunction(timeline, "IsPlaying");
     unusable_ = !allActors_.valid() || !baseTick_ || !propsOk || !fnOk;
-    HSP_LOG("corpses: %s", unusable_ ? "this game build differs from the one the mod knows; corpse fix off" : "corpse fix ready");
+    UClass* comp = FindClass("ActorComponent");
+    UFunction* setTick = comp ? FindFunction(comp, "SetComponentTickEnabled") : nullptr;
+    FProperty* tonus = FindProperty(willie_, "All Body Tonus");
+    driverOk_ = setTick && FindProperty(setTick, "bEnabled") && FindFunction(comp, "IsComponentTickEnabled") && tonus && PropertySize(tonus) == 8;
+    HSP_LOG("corpses: %s; animation driver pause %s", unusable_ ? "this game build differs from the one the mod knows; corpse fix off" : "corpse fix ready",
+            driverOk_ ? "ready" : "MISSING");
     return !unusable_;
 }
 
@@ -67,24 +77,56 @@ bool CorpseFixes::Awake(UObject* f) {
     return Alive(driver) && CallBool(driver, "IsAnyRigidBodyAwake");
 }
 
-bool CorpseFixes::Settled(UObject* f, Snapshot& snap) {
+bool CorpseFixes::Settled(UObject* f, Snapshot& snap, std::string& why) {
     bool player = true;
-    if (!GetBool(f, "Player", player) || player) return false;   // the player's own body is never touched
-    if (Awake(f)) { snap.still = 0; return false; }
+    if (!GetBool(f, "Player", player) || player) { why = "player"; return false; }   // the player's own body is never touched
+    bool ded = false;
+    if (!GetBool(f, "DED", ded) || !ded) { why = "not dead"; snap.still = 0; return false; }
+    UObject* body = Obj(f, "Mesh");
+    if (!Alive(body) || CallBool(body, "IsAnyRigidBodyAwake")) { why = "body awake"; snap.still = 0; return false; }
+    UObject* driver = Obj(f, "DriverSkeleton");
+    if (Alive(driver) && CallBool(driver, "IsAnyRigidBodyAwake")) { why = "animation driver awake"; snap.still = 0; return false; }
     UObject* death = Obj(f, "Death Timeline");
-    if (Alive(death) && CallBool(death, "IsPlaying")) { snap.still = 0; return false; }
+    if (Alive(death) && CallBool(death, "IsPlaying")) { why = "death timeline playing"; snap.still = 0; return false; }
     double now[kWatchedCount];
     for (int i = 0; i < kWatchedCount; ++i) {
         const double* v = Field<double>(f, kWatched[i]);
-        if (!v) return false;
+        if (!v) { why = "value missing"; return false; }
         now[i] = *v;
     }
-    snap.still = std::equal(now, now + kWatchedCount, snap.v) ? snap.still + 1 : 0;
+    why.clear();
+    for (int i = 0; i < kWatchedCount; ++i)
+        if (now[i] != snap.v[i]) {
+            char buf[96];
+            snprintf(buf, sizeof buf, "%s%s %.4g", why.empty() ? "changing: " : ", ", kWatched[i], now[i]);
+            why += buf;
+        }
+    snap.still = why.empty() ? snap.still + 1 : 0;
     std::copy(now, now + kWatchedCount, snap.v);
+    if (why.empty() && snap.still < kStillPasses) why = "settling";
     return snap.still >= kStillPasses;
 }
 
-void CorpseFixes::Wake(UObject* f) { Call(f, "SetActorTickEnabled").set<bool>("bEnabled", true).invoke(); }
+// Only on a corpse at rest whose muscle tone is 0, and only a tick that was on (one the game turned off stays off).
+void CorpseFixes::PauseDriver(Off& o, UObject* f) {
+    if (o.driver || !driverOk_) return;
+    const double* tonus = Field<double>(f, "All Body Tonus");
+    UObject* d = Obj(f, "DriverSkeleton");
+    if (!tonus || *tonus != 0 || !Alive(d) || !CallBool(d, "IsComponentTickEnabled")) return;
+    if (Call(d, "SetComponentTickEnabled").set<bool>("bEnabled", false).invoke()) o.driver = d;
+}
+
+void CorpseFixes::ResumeDriver(Off& o, UObject* f) {
+    if (!o.driver) return;
+    UObject* d = Obj(f, "DriverSkeleton");
+    if (d == o.driver && Alive(d)) Call(d, "SetComponentTickEnabled").set<bool>("bEnabled", true).invoke();
+    o.driver = nullptr;
+}
+
+void CorpseFixes::Wake(Off& o, UObject* f) {
+    ResumeDriver(o, f);
+    Call(f, "SetActorTickEnabled").set<bool>("bEnabled", true).invoke();
+}
 
 UObject* CorpseFixes::Resolve(const Off& o) const {
     UObject* now = ObjectAt(o.index);
@@ -93,18 +135,18 @@ UObject* CorpseFixes::Resolve(const Off& o) const {
 
 void CorpseFixes::Frame() {
     if (off_.empty()) return;
-    off_.erase(std::remove_if(off_.begin(), off_.end(), [&](const Off& o) {
+    off_.erase(std::remove_if(off_.begin(), off_.end(), [&](Off& o) {
         UObject* f = Resolve(o);
         if (!f) return true;
         if (!Awake(f)) return false;
-        Wake(f);
+        Wake(o, f);
         return true;
     }), off_.end());
 }
 
 void CorpseFixes::WakeAll() {
-    for (const Off& o : off_)
-        if (UObject* f = Resolve(o)) Wake(f);
+    for (Off& o : off_)
+        if (UObject* f = Resolve(o)) Wake(o, f);
     off_.clear();
     watch_.clear();
 }
@@ -121,6 +163,10 @@ void CorpseFixes::Pass(UObject* gameMode) {
     if (!allActors_.invoke(statics_)) return;
     const TArrayRaw found = allActors_.take<TArrayRaw>(2);
     const std::vector<UObject*> fighters(found.data, found.data + (found.data && found.num > 0 ? found.num : 0));
+    // Corpses already asleep follow corpse_anim as it is now.
+    const bool anim = s_.corpseAnim;
+    for (Off& o : off_)
+        if (UObject* f = Resolve(o)) { if (anim) PauseDriver(o, f); else ResumeDriver(o, f); }
     std::unordered_map<UObject*, Snapshot> watch;
     CorpseCounts n;
     for (UObject* f : fighters) {
@@ -130,15 +176,30 @@ void CorpseFixes::Pass(UObject* gameMode) {
         ++n.dead;
         if (std::any_of(off_.begin(), off_.end(), [&](const Off& o) { return o.obj == f; })) continue;
         UClass* cls = ClassOf(f);
-        if (FindFunction(cls, "ReceiveTick") != baseTick_) continue;   // a subclass with its own tick: left alone
-        if (!CallBool(f, "IsActorTickEnabled")) continue;              // never re-enable a tick the game turned off
         auto it = watch_.find(f);
         Snapshot snap = it == watch_.end() ? Snapshot{} : it->second;
-        if (!Settled(f, snap)) { watch[f] = snap; continue; }
-        if (Call(f, "SetActorTickEnabled").set<bool>("bEnabled", false).invoke()) off_.push_back({f, ObjectIndex(f), cls});
+        std::string why;
+        bool settled = false;
+        if (FindFunction(cls, "ReceiveTick") != baseTick_) why = "its class has its own tick";   // left alone
+        else if (!CallBool(f, "IsActorTickEnabled")) why = "the game turned its tick off";      // never re-enabled
+        else settled = Settled(f, snap, why);
+        if (!settled) {
+            ++snap.passes;
+            if (logged_ < kMaxLogs && snap.logged < 3 && snap.passes == kLogAtPasses[snap.logged]) {
+                ++snap.logged;
+                ++logged_;
+                HSP_LOG("corpses: %s dead %d s, still ticking: %s", ObjectName(f).c_str(), snap.passes / 4, why.c_str());
+            }
+            watch[f] = snap;
+            continue;
+        }
+        if (!Call(f, "SetActorTickEnabled").set<bool>("bEnabled", false).invoke()) continue;
+        off_.push_back({f, ObjectIndex(f), cls});
+        if (anim) PauseDriver(off_.back(), f);
     }
     watch_.swap(watch);
     n.tickOff = int(off_.size());
+    n.animOff = int(std::count_if(off_.begin(), off_.end(), [](const Off& o) { return o.driver != nullptr; }));
     counts_ = n;
 }
 

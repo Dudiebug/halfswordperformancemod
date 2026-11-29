@@ -8,12 +8,14 @@
 #include "bench.h"
 #include "blood.h"
 #include "config.h"
+#include "constraints.h"
 #include "corpses.h"
 #include "core/perf_core.h"
 #include "log.h"
 #include "menu.h"
 #include "physics.h"
 #include "profiler.h"
+#include "render.h"
 #include "threads.h"
 #include "weapons.h"
 #include "ue/engine.h"
@@ -38,6 +40,9 @@ std::unique_ptr<WeaponFixes> g_weapons;
 std::unique_ptr<CorpseFixes> g_corpses;
 std::unique_ptr<BloodFixes> g_blood;
 std::unique_ptr<PhysicsFixes> g_physics;
+std::unique_ptr<RenderFixes> g_render;
+std::unique_ptr<ConstraintFixes> g_joints;
+ConstraintCounts g_jointsLogged;   // the counts at the last perf line
 ThreadTimes g_threads;
 // The original Func is ProcessInternal running the game mode's ReceiveTick body, which is empty in this build
 // (it only stores DeltaSeconds): with skip_empty_gamemode_tick it is not run. Never set when another mod's Func is there.
@@ -90,7 +95,9 @@ void ToggleFixes() {
     g_corpses->SetActive(g_armor->Active());
     g_blood->SetActive(g_armor->Active());
     g_physics->SetActive(g_armor->Active());
-    HSP_LOG("key: armour, weapon, corpse, blood and physics fixes %s", g_armor->Active() ? "ON" : "OFF (as the game ships)");
+    g_render->SetActive(g_armor->Active());
+    g_joints->SetActive(g_armor->Active());
+    HSP_LOG("key: armour, weapon, corpse, blood, physics, render and joint fixes %s", g_armor->Active() ? "ON" : "OFF (as the game ships)");
     g_tick.frames.Reset();   // the next perf line covers one setting only
     g_tick.lastLog = g_tick.lastFrame;
 }
@@ -171,20 +178,28 @@ void OnGameTick(UObject* gameMode) {
         g_corpses->Pass(gameMode);
         g_blood->Pass();
         g_physics->Pass(gameMode, &Console);
+        g_render->Pass(gameMode, &Console);
+        g_joints->Pass();
     }
     if (g_settings.logSeconds > 0 && now - g_tick.lastLog >= g_settings.logSeconds * 1000.0) {
         if (g_tick.frames.Count() > 0) {
             const ArmorCounts c = g_armor->Counts();
             const WeaponCounts wc = g_weapons->Counts();
             const CorpseCounts cc = g_corpses->Counts();
+            const RenderCounts rc = g_render->Counts();
+            const ConstraintCounts jc = g_joints->Counts();
             const std::string cpu = g_threads.Line(g_tick.frames.Average());
-            HSP_LOG("perf: frames %zu avg %.1f ms p99 %.1f max %.1f | fighters %d (dead %d, tick off %d; bounds %d, skeleton follows %d), "
-                    "armour pieces %d (leader pose %d, shadow off %d, ray tracing off %d), weapons %d (tick off %d), cheaper blood (snapshot %d, footsteps %d), physics (islands %d per worker, scheduling %s), fixes %s%s",
+            HSP_LOG("perf: frames %zu avg %.1f ms p99 %.1f max %.1f | fighters %d (dead %d, tick off %d, anim off %d; bounds %d, skeleton follows %d, update every frame %d), "
+                    "armour pieces %d (leader pose %d, shadow off %d, ray tracing off %d), weapons %d (tick off %d), cheaper blood (snapshot %d, footsteps %d), "
+                    "physics (islands %d per worker, scheduling %s), skin cache %d MB, invisible meshes %d, wound decals fading %d, "
+                    "joint calls %llu (skipped %llu), fixes %s%s",
                     g_tick.frames.Count(), g_tick.frames.Average(), g_tick.frames.P99(), g_tick.frames.Max(), c.fighters, cc.dead, cc.tickOff,
-                    c.bodyBounds, c.headLeader, c.pieces, c.leader, c.shadowOff, c.rtOff, wc.weapons, wc.tickOff,
+                    cc.animOff, c.bodyBounds, c.headLeader, c.uroOff, c.pieces, c.leader, c.shadowOff, c.rtOff, wc.weapons, wc.tickOff,
                     int(g_blood->Counts().snapshot), int(g_blood->Counts().footsteps),
-                    g_physics->Counts().islandMin, g_physics->Counts().scheduling ? "on" : "off",
+                    g_physics->Counts().islandMin, g_physics->Counts().scheduling ? "on" : "off", rc.skinCacheMb, rc.invisible, rc.decals,
+                    (unsigned long long)(jc.calls - g_jointsLogged.calls), (unsigned long long)(jc.skipped - g_jointsLogged.skipped),
                     g_armor->Active() ? "on" : "OFF", cpu.c_str());
+            g_jointsLogged = jc;
         }
         g_tick.frames.Reset();
         g_tick.lastLog = now;
@@ -250,6 +265,8 @@ DWORD WINAPI ModMain(void*) {
     g_corpses = std::make_unique<CorpseFixes>(g_settings);
     g_blood = std::make_unique<BloodFixes>(g_settings);
     g_physics = std::make_unique<PhysicsFixes>(g_settings);
+    g_render = std::make_unique<RenderFixes>(g_settings);
+    g_joints = std::make_unique<ConstraintFixes>(g_settings);
     for (;;) {
         if (GetTickCount64() - g_lastTickMs.load(std::memory_order_relaxed) > 2000) TryInstall();
         Sleep(1000);

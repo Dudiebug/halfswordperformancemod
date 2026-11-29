@@ -178,12 +178,17 @@ const char* const kLabels[] = {
     "Skip the game mode's empty tick",
     "Physics on more threads (same result)",
     "Animation on more threads (same result)",
+    "Skin cache sized to video memory",
+    "Invisible meshes: no shadow or ray tracing",
+    "Still corpses' animation stops too",
+    "Skip joint settings that did not change",
+    "Wound decals fade at a pixel across",
     "Frame time counters (F10)",
     "Mod fixes (compare with Ctrl + F9)",
     "Record a profile (Ctrl + Shift + F9)",
     "Close (F9 or Esc)",
 };
-static_assert(sizeof kLabels / sizeof kLabels[0] == 18, "one label per row");
+static_assert(sizeof kLabels / sizeof kLabels[0] == 23, "one label per row");
 }  // namespace
 
 UObject* Menu::PlayerController(UObject* gameMode) {
@@ -255,7 +260,7 @@ bool Menu::Build() {
         SetVis(row, kHitTestInvisible);
         Call(button, "SetBackgroundColor").set("InBackgroundColor", kRowIdle).invoke();
         UObject* inButton = Builder::AddTo(button, "SetContent", row);
-        Builder::Pad(inButton, {12, 5, 12, 5});
+        Builder::Pad(inButton, {12, 3, 12, 3});   // 23 rows fit a 1080 p screen
         Builder::HAlign(inButton, kFill);
         UObject* ls = Builder::AddTo(row, "AddChildToHorizontalBox", label);
         if (ls) Call(ls, "SetSize").set("InSize", ChildSize{1, 1}).invoke();
@@ -354,6 +359,11 @@ MenuAction Menu::Change(int row, int dir, core::Settings& s) {
     case kSkipTick: s.skipEmptyGameModeTick = !s.skipEmptyGameModeTick; break;
     case kIslands: s.physicsIslands = !s.physicsIslands; break;
     case kScheduling: s.threadScheduling = !s.threadScheduling; break;
+    case kSkinCache: s.skinCache = !s.skinCache; break;
+    case kInvisible: s.invisibleMeshes = !s.invisibleMeshes; break;
+    case kCorpseAnim: s.corpseAnim = !s.corpseAnim; break;
+    case kJoints: s.unchangedJoints = !s.unchangedJoints; break;
+    case kDecals: s.decalFade = !s.decalFade; break;
     case kOverlay: return MenuAction::ToggleOverlay;
     case kFixes: return MenuAction::ToggleFixes;
     case kProfile: return MenuAction::ToggleProfile;
@@ -381,6 +391,11 @@ void Menu::Refresh(const core::Settings& s, const MenuInfo& info, bool statsDue)
     v[kSkipTick] = onOff(s.skipEmptyGameModeTick);
     v[kIslands] = onOff(s.physicsIslands);
     v[kScheduling] = onOff(s.threadScheduling);
+    v[kSkinCache] = onOff(s.skinCache);
+    v[kInvisible] = onOff(s.invisibleMeshes);
+    v[kCorpseAnim] = s.corpseSleep ? onOff(s.corpseAnim) : "needs still corpses on";
+    v[kJoints] = onOff(s.unchangedJoints);
+    v[kDecals] = onOff(s.decalFade);
     v[kOverlay] = onOff(info.overlay);
     v[kFixes] = info.fixesActive ? "on" : "off (as the game ships)";
     v[kProfile] = info.recording ? "recording, click to stop" : "start";

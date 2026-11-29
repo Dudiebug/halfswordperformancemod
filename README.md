@@ -33,6 +33,14 @@ combat changes. Every performance fix is on by default; the F9 menu turns each o
   physics blending on worker threads and skinned meshes ahead in the tick queue, and has the task scheduler raise the
   priority of work something is waiting on. Only where and when the work runs changes. The first `physics:` lines
   in `HSPerf.log` show which of these the game already had.
+- **Skin cache sized to the card.** The game caps the GPU skin cache at 128 MB for the whole scene; every armour
+  piece past the cap is skinned again in each pass that draws it. With 8 GB of video memory or more the mod raises the
+  cap to 512 MB (256 MB with 6 GB or more). Meshes look the same.
+- **Still corpses' animation stops too.** Once a dead fighter has settled and its tick is paused, its limp animation
+  driver pauses with it, and resumes the moment the body is moved.
+- **Joint settings that did not change are skipped.** While a weapon is held, the game sets the hand and weapon
+  joints' limits and drive every frame, nearly always to the values they already have. The mod skips those calls
+  when the values are exactly the same; any change goes through as before.
 - **Optional: no blood or dent painting.** Off by default (blood stays); this is the game's own switch.
 - **Frame time counters** on a key, and a performance line in `HSPerf.log` that also splits the CPU time between the
   game, render and RHI threads, and says when the frame is waiting on the GPU (or a frame cap) instead.
@@ -58,7 +66,7 @@ To uninstall, delete `winhttp.dll`. You can also delete `HSPerf.ini` and `HSPerf
 |---|---|
 | F9 | Settings menu (during a fight) |
 | F10 | Frame time counters on or off |
-| Ctrl + F9 | Armour, weapon, corpse, blood and physics fixes off or on, to compare with the stock game |
+| Ctrl + F9 | Armour, weapon, corpse, blood, physics, render and joint fixes off or on, to compare with the stock game |
 | Ctrl + Shift + F9 | Blueprint profiler: starts recording; press again to stop |
 | Ctrl + Alt + F9 | Scheduling bench: tries thread settings against the ones in use during a fight (about 2 min) |
 
@@ -115,6 +123,11 @@ A file from an older version is updated on the first start: the settings whose d
 | `physics_islands` | 1 | Physics shares groups of touching bodies out among more CPU threads (same result) |
 | `island_min_per_worker` | 8 | Bodies or joints one thread takes before another joins in (the game uses 50) |
 | `thread_scheduling` | 1 | Animation and physics blending on worker threads, task priorities (same result) |
+| `skin_cache` | 1 | GPU skin cache raised to 512 MB with 8 GB of video memory (256 MB with 6 GB); never lowered |
+| `invisible_meshes` | 1 | Fighter meshes with only the invisible material cast no shadow and leave the ray tracing scene (the current game build already does this itself) |
+| `corpse_anim` | 1 | A still corpse's animation driver pauses with it (needs `corpse_sleep`) |
+| `unchanged_joints` | 1 | Hand and weapon joint settings set to the values they already have are skipped |
+| `decal_fade` | 1 | Wound decals on a fighter fade once about a pixel across (the current game build puts them on the level instead, so none are changed) |
 | `skip_empty_gamemode_tick` | 1 | Skips the game mode's empty per-frame Blueprint (about a microsecond a frame) |
 | `menu_key` | F9 | The settings menu key; with Ctrl the compare switch, with Ctrl + Shift the profiler (`none` for no key) |
 | `overlay_key` | F10 | The counters key (`none` for no key) |

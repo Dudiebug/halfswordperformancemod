@@ -6,16 +6,23 @@
 // sleep and whose values have stopped changing, all of that writes what is already there. This turns the actor tick
 // off on exactly those fighters and back on, before the next frame's tick, as soon as the body wakes (a hit, a
 // kick, a weapon landing on it) or DED is cleared. A fighter class with a ReceiveTick of its own is left alone.
+//
+// corpse_anim: the corpse's DriverSkeleton runs ABP_Willie (the fighter's whole animation graph, ~600 Blueprint input
+// evaluations an update) every frame; the body copies its pose, but a dead body's ragdoll is fully simulated and its
+// muscle tone is 0 once the death timeline has finished, so that pose moves nothing. Its component tick is turned off
+// with the actor's (only when it was on and the tone is 0) and back on first when the corpse wakes. Its physics bodies
+// and the body's own physics are untouched.
 #pragma once
 #include "core/perf_core.h"
 #include "ue/engine.h"
 #include <cstdint>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
 namespace hsp {
 
-struct CorpseCounts { int dead = 0, tickOff = 0; };
+struct CorpseCounts { int dead = 0, tickOff = 0, animOff = 0; };
 
 class CorpseFixes {
 public:
@@ -26,19 +33,23 @@ public:
     CorpseCounts Counts() const { return counts_; }
 
 private:
-    struct Off { ue::UObject* obj; int32_t index; ue::UClass* cls; };
+    // driver: the DriverSkeleton whose component tick this mod turned off (nullptr = none).
+    struct Off { ue::UObject* obj; int32_t index; ue::UClass* cls; ue::UObject* driver = nullptr; };
     // The values the tick still advances on a corpse. Equal on kStillPasses passes in a row = it has settled.
-    struct Snapshot { double v[6] = {}; int still = 0; };   // one per kWatched
+    // passes/logged: how long it has been watched, and how many "still ticking" lines it has had (the in-game check).
+    struct Snapshot { double v[6] = {}; int still = 0; int passes = 0; int logged = 0; };   // one per kWatched
     bool Prepare();
-    bool Settled(ue::UObject* f, Snapshot& snap);
+    bool Settled(ue::UObject* f, Snapshot& snap, std::string& why);   // why: what keeps it awake
     bool Awake(ue::UObject* f);
-    void Wake(ue::UObject* f);
+    void Wake(Off& o, ue::UObject* f);
+    void PauseDriver(Off& o, ue::UObject* f);
+    void ResumeDriver(Off& o, ue::UObject* f);
     void WakeAll();
     ue::UObject* Resolve(const Off& o) const;
 
     const core::Settings& s_;
     bool active_ = true;
-    bool prepared_ = false, unusable_ = false;
+    bool prepared_ = false, unusable_ = false, driverOk_ = false;
     ue::UClass* willie_ = nullptr;
     int32_t willieIndex_ = -1;
     ue::UFunction* baseTick_ = nullptr;   // Willie_BP_C's own ReceiveTick
@@ -47,6 +58,7 @@ private:
     std::vector<Off> off_;
     std::unordered_map<ue::UObject*, Snapshot> watch_;   // dead fighters not asleep yet, rebuilt every pass
     CorpseCounts counts_;
+    int logged_ = 0;   // "still ticking" lines this level (capped)
 };
 
 }  // namespace hsp

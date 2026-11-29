@@ -15,10 +15,12 @@
 #include <cstdint>
 #include <string>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace hsp {
 
-struct ArmorCounts { int fighters = 0, pieces = 0, leader = 0, shadowOff = 0, rtOff = 0, bodyBounds = 0, headLeader = 0; };
+struct ArmorCounts { int fighters = 0, pieces = 0, leader = 0, shadowOff = 0, rtOff = 0, bodyBounds = 0, headLeader = 0, uroOff = 0; };
 
 class ArmorFixes {
 public:
@@ -34,13 +36,16 @@ private:
     struct Piece { bool leader = false; bool shadowOff = false; bool rtOff = false; float scale = 0; };
     // A fighter's own meshes. scale/tick: the body's BoundsScale and VisibilityBasedAnimTickOption before this mod
     // changed them (0 / -1 = untouched). follower: the SK_Skeleton made to follow the body.
-    struct Body { ue::UObject* mesh = nullptr; float scale = 0; int tick = -1; ue::UObject* follower = nullptr; };
+    // uro: the fighter's skeletal meshes whose update rate optimisation this mod turned off (object, its array slot).
+    struct Body { ue::UObject* mesh = nullptr; float scale = 0; int tick = -1; ue::UObject* follower = nullptr;
+                  std::vector<std::pair<ue::UObject*, int32_t>> uro; };
     bool Prepare();
     bool CameraLocation(ue::UObject* gameMode, ue::FVector& out);
     void FixPiece(ue::UObject* piece, ue::UObject* body, Piece& rec, bool wantShadow);
     void LogBounds(ue::UObject* fighter, ue::UObject* body, ue::UObject* piece);   // for the in-game check of armor_bounds
     void FixBody(ue::UObject* body, Body& rec);
     void FixFollower(ue::UObject* fighter, ue::UObject* body, Body& rec);
+    void FixUro(ue::UObject* fighter, Body& rec);
 
     const core::Settings& s_;
     bool active_ = true;
@@ -57,6 +62,9 @@ private:
     std::string rtParam_;                 // SetVisibleInRayTracing's bool parameter ("" = not in this build)
     bool tickOptOk_ = false;              // VisibilityBasedAnimTickOption is the 1-byte field this mod expects
     bool followersOk_ = false;            // the skeleton field and AnimClass were found
+    ue::PreparedCall components_;         // Actor.K2_GetComponentsByClass
+    ue::UClass* skelClass_ = nullptr;
+    bool uroOk_ = false;                  // bEnableUpdateRateOptimizations and K2_GetComponentsByClass were found
     bool followerLogged_ = false;
     ArmorCounts counts_;
     int failures_ = 0;

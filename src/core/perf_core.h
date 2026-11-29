@@ -33,6 +33,11 @@ struct Settings {
     bool physicsIslands = true;      // physics islands shared out among more worker threads (same result)
     int islandMinPerWorker = 8;      // bodies / constraints per worker before another one joins (the game: 50)
     bool threadScheduling = true;    // animation and physics work on worker threads, task priorities (same result)
+    bool skinCache = true;           // the GPU skin cache sized to the card's video memory (the game caps it at 128 MB)
+    bool invisibleMeshes = true;     // meshes that draw nothing (Invisible_Mat) cast no shadow and leave ray tracing
+    bool corpseAnim = true;          // a still corpse's animation driver (DriverSkeleton) stops ticking with it
+    bool unchangedJoints = true;     // a joint limit or drive set to the values it already has is not set again
+    bool decalFade = true;           // wound decals fade out when about a pixel across (the game: never)
     int overlayKey = 0x79;           // virtual key (VK_F10): stat fps / stat unit on and off
     int menuKey = 0x78;              // virtual key (VK_F9): the settings menu
     int logSeconds = 10;             // a perf line every N seconds (0 = never)
@@ -108,6 +113,11 @@ inline Settings ParseSettings(const std::string& text) {
         else if (k == "physics_islands") s.physicsIslands = ParseBool(v, s.physicsIslands);
         else if (k == "island_min_per_worker") { const int n = std::atoi(v.c_str()); if (n >= 1 && n <= 1000) s.islandMinPerWorker = n; }
         else if (k == "thread_scheduling") s.threadScheduling = ParseBool(v, s.threadScheduling);
+        else if (k == "skin_cache") s.skinCache = ParseBool(v, s.skinCache);
+        else if (k == "invisible_meshes") s.invisibleMeshes = ParseBool(v, s.invisibleMeshes);
+        else if (k == "corpse_anim") s.corpseAnim = ParseBool(v, s.corpseAnim);
+        else if (k == "unchanged_joints") s.unchangedJoints = ParseBool(v, s.unchangedJoints);
+        else if (k == "decal_fade") s.decalFade = ParseBool(v, s.decalFade);
         else if (k == "overlay_key") s.overlayKey = ParseKey(v, s.overlayKey);
         else if (k == "menu_key") s.menuKey = ParseKey(v, s.menuKey);
         else if (k == "log_seconds") { const int n = std::atoi(v.c_str()); if (n >= 0 && n <= 3600) s.logSeconds = n; }
@@ -178,6 +188,17 @@ inline std::string SettingsIni(const Settings& s) {
     t += "; Animation and physics blending run on worker threads, physics island groups twice per worker, skinned meshes\n";
     t += "; tick first and task priorities follow the work waiting on them (only where and when, never what, is computed).\n";
     t += std::string("thread_scheduling=") + b(s.threadScheduling) + "\n";
+    t += "; The GPU skin cache gets 512 MB on a card with 8 GB or more (256 MB with 6 GB): the game caps it at 128 MB, and\n";
+    t += "; every skinned mesh past that is skinned again in each pass that draws it. Looks the same.\n";
+    t += std::string("skin_cache=") + b(s.skinCache) + "\n";
+    t += "; Fighter meshes whose material draws nothing (Invisible_Mat) cast no shadow and leave ray tracing. Looks the same.\n";
+    t += std::string("invisible_meshes=") + b(s.invisibleMeshes) + "\n";
+    t += "; With corpse_sleep, a still corpse's animation driver (the animated skeleton the body follows) stops too.\n";
+    t += std::string("corpse_anim=") + b(s.corpseAnim) + "\n";
+    t += "; A joint limit or drive the game sets every frame to the values it already has is not set again (same result).\n";
+    t += std::string("unchanged_joints=") + b(s.unchangedJoints) + "\n";
+    t += "; Wound decals fade out when they are about a pixel across (the game draws them at any distance).\n";
+    t += std::string("decal_fade=") + b(s.decalFade) + "\n";
     t += "; Opens the settings menu. Ctrl + this key turns the mod's fixes off and on, to compare; Ctrl + Shift + this key\n";
     t += "; starts a profile, and again stops it; Ctrl + Alt + this key runs the scheduling bench.\n";
     t += "menu_key=" + KeyName(s.menuKey) + "\n";
