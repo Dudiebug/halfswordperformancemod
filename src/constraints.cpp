@@ -3,6 +3,8 @@
 #include <atomic>
 #include <cstring>
 #include <string>
+#include <unordered_map>
+#include <windows.h>
 #include <vector>
 
 namespace hsp {
@@ -33,6 +35,24 @@ StepFn g_step = nullptr;
 std::atomic<bool> g_on{false};
 std::atomic<int> g_frameOk{0};   // 0 = not checked yet, 1 = the frame layout checks out, -1 = it does not (thunks pass through)
 std::atomic<uint64_t> g_calls{0}, g_skipped{0};
+
+// The audit's P1-2 joint check: a skip only when the joint is not broken. IsBroken (the component's own function) is
+// asked at most once a quarter second per joint; a joint that breaks in between is skipped as before, which is the same
+// result (the values are unchanged, and a re-created joint is built from them).
+struct Broken { uint64_t at; bool broken; };
+std::unordered_map<UObject*, Broken> g_broken;   // game thread only (Blueprint calls)
+std::atomic<uint64_t> g_brokenRuns{0};
+
+bool JointBroken(UObject* comp) {
+    const uint64_t now = GetTickCount64();
+    auto it = g_broken.find(comp);
+    if (it != g_broken.end() && now - it->second.at < 250) return it->second.broken;
+    if (g_broken.size() > 4096) g_broken.clear();
+    Call c(comp, "IsBroken");
+    const bool broken = c.valid() && c.invoke() && c.get<bool>("ReturnValue");
+    g_broken[comp] = Broken{now, broken};
+    return broken;
+}
 
 bool SameFloat(const uint8_t* comp, int32_t off, const uint8_t* arg) { return std::memcmp(comp + off, arg, 4) == 0; }
 
@@ -81,7 +101,8 @@ void Run(Kind k, UObject* context, void* stack, void* result) {
     alignas(16) uint8_t a[3][16] = {};
     const int n = k == kDrive ? 3 : 2;
     for (int i = 0; i < n; ++i) g_step(frame, obj, a[i]);
-    if (*code == kEndFunctionParms && Unchanged(k, reinterpret_cast<const uint8_t*>(context), a)) {
+    if (*code == kEndFunctionParms && Unchanged(k, reinterpret_cast<const uint8_t*>(context), a) &&
+        !(JointBroken(context) && (g_brokenRuns.fetch_add(1, std::memory_order_relaxed), true))) {
         ++code;   // P_FINISH
         g_skipped.fetch_add(1, std::memory_order_relaxed);
         return;
