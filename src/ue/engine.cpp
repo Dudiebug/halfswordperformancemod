@@ -269,6 +269,10 @@ bool CheckProcessEventSlot(const UObject* first) {
 
 uint64_t BuildKey() { return g_key; }
 bool KnownExe() { return g_build && g_build != &g_found; }
+TextSection Text() {
+    if (!g_base || g_text.end <= g_text.begin) return {};
+    return {reinterpret_cast<uint8_t*>(g_base + g_text.begin), g_text.begin, size_t(g_text.end - g_text.begin)};
+}
 
 bool Init(int forceUnknownBuild) {
     g_base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
@@ -442,7 +446,7 @@ std::vector<UObject*> FindInstances(const char* className) {
     bool lastMatch = false;
     for (int32_t i = 0, n = ObjectCount(); i < n; ++i) {
         UObject* o = ObjectAt(i);
-        if (!o || IsDefaultObject(o)) continue;
+        if (!o || IsDefaultObject(o) || IsGarbage(o)) continue;   // destroyed: never handed back to the caller
         UClass* c = ClassOf(o);
         if (!c) continue;
         if (c != lastClass) {
@@ -559,6 +563,22 @@ FProperty* StructMember(const UObject* scriptStruct, const std::string& member) 
 
 int32_t PropertyOffset(const FProperty* p) { return Read<int32_t>(p, kPropOffset); }
 int32_t PropertySize(const FProperty* p) { return Read<int32_t>(p, kPropElementSize); }
+// FArrayProperty keeps Inner right after FProperty (0x70) or after its flags (0x78), depending on the engine version: the
+// one that is a property at offset 0 of the element is it.
+FProperty* ArrayInner(const FProperty* p) {
+    if (!p || PropertyType(p) != "ArrayProperty") return nullptr;
+    for (size_t off : {size_t(0x70), size_t(0x78)}) {
+        const void* q = Read<const void*>(p, off);
+        const uintptr_t a = reinterpret_cast<uintptr_t>(q);
+        if (a < 0x10000 || (a & 7) || a >= 0x800000000000ull || IsBadReadPtr(q, kPropOffset + 4)) continue;
+        const void* fc = Read<const void*>(q, kFFieldClass);
+        if (!fc || IsBadReadPtr(fc, 8)) continue;
+        const std::string type = PropertyType(static_cast<const FProperty*>(q));
+        if (type.size() > 8 && type.compare(type.size() - 8, 8, "Property") == 0 && Read<int32_t>(q, kPropOffset) == 0)
+            return static_cast<FProperty*>(const_cast<void*>(q));
+    }
+    return nullptr;
+}
 int32_t PropertyArrayDim(const FProperty* p) { return Read<int32_t>(p, kPropArrayDim); }
 uint64_t PropertyFlags(const FProperty* p) { return Read<uint64_t>(p, kPropFlags); }
 std::string PropertyName(const FProperty* p) { return NameToString(Read<FName>(p, kFFieldName)); }

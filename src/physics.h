@@ -18,15 +18,24 @@
 // Damage marker spheres and armour pieces: left alone. The stuck-weapon box (Constraint_Weapon_Stuck_BP) collects the
 // fighter's components it overlaps, by their bone and HP tags, for dismemberment, so their overlap events are read.
 // Their collision, object type, overlap events and simulation are logged once for the first fighter wearing armour.
+//
+// Since 0.7.3 a.ParallelAnimEvaluation and a.ParallelBlendPhysics are set only while frame_end_fix is in place (both make
+// more components join the end-of-frame sync list the crash fix protects), and a.ParallelBlendPhysics only with
+// parallel_blend_physics=1 (off by default; 0.6.0-0.7.2 set it with the rest).
+//
+// Fixed physics step (fixed_physics_step, a test, off by default): UPhysicsSettings' bTickPhysicsAsync on with a 5 ms
+// AsyncFixedTimeStepSize, written to the settings object; the engine reads them when it makes a level's physics scene,
+// so it takes effect on the next level load. Not the same result: per-tick forces land on the next fixed step.
 #pragma once
 #include "core/perf_core.h"
 #include "ue/engine.h"
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace hsp {
 
-struct PhysicsCounts { int islandMin = 0; bool scheduling = false; };
+struct PhysicsCounts { int islandMin = 0; bool scheduling = false; int spheres = 0; };
 
 // The value the game itself runs a console variable this mod sets with (the islands' 50, or what the scheduling ones
 // read before the mod first set them). False: not one of them, or not read yet.
@@ -39,15 +48,19 @@ public:
     explicit PhysicsFixes(const core::Settings& s) : s_(s) {}   // s is read on every pass: the menu changes it live
     // console: runs a console command (world context = the game mode).
     using Console = void (*)(ue::UObject* worldContext, const char* command);
-    void Pass(ue::UObject* gameMode, Console console);
+    // frameEndFix: the end-of-frame crash fix is in place (the scheduling values that feed that loop wait for it).
+    void Pass(ue::UObject* gameMode, Console console, const std::vector<ue::UObject*>& fighters, bool frameEndFix);
     void SetActive(bool on) { active_ = on; }   // false: everything put back on the next pass (the A/B key)
     PhysicsCounts Counts() const { return counts_; }
 
 private:
     bool Prepare();
     void Islands(ue::UObject* gameMode, Console console);
-    void Scheduling(ue::UObject* gameMode, Console console);
-    void LogFighter(ue::UObject* fighter, ue::UObject* body);
+    void Scheduling(ue::UObject* gameMode, Console console, bool frameEndFix);
+    void FixedStep();
+    void Spheres(const std::vector<ue::UObject*>& fighters);
+    void SpheresBack();
+    bool LogFighter(ue::UObject* fighter, ue::UObject* body);   // false: not set up yet, nothing logged
 
     const core::Settings& s_;
     bool active_ = true;
@@ -55,10 +68,20 @@ private:
     ue::UClass* willie_ = nullptr;
     int32_t willieIndex_ = -1;
     ue::UObject* statics_ = nullptr;
-    ue::PreparedCall allActors_;
     int islandsSet_ = 0;   // the value this mod last set (0 = never touched)
     bool schedulingOn_ = false;   // the scheduling values are the mod's (false: the game's own)
-    bool logged_ = false;
+    // fixed_physics_step: the settings object's values before this mod changed them (read once).
+    int fixedRead_ = 0;           // 0 not read, 1 read, -1 not in this build
+    bool fixedOn_ = false, asyncWas_ = false;
+    float stepWas_ = 0;
+    // marker_spheres: per fighter class, the offsets of its "DM Sphere ..." component fields; the spheres this mod set.
+    struct Sphere { int32_t index; ue::UClass* cls; };
+    std::vector<std::pair<ue::UClass*, std::vector<int32_t>>> sphereFields_;
+    std::vector<std::pair<ue::UObject*, Sphere>> spheres_;
+    std::vector<ue::UObject*> sphereFighters_;   // fighters already done
+    ue::FProperty* parentBound_ = nullptr;
+    bool sphereOk_ = false, sphereLooked_ = false;
+    std::vector<ue::UClass*> loggedClasses_;   // fighter classes already described in the log
     PhysicsCounts counts_;
 };
 

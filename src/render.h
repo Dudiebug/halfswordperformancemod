@@ -14,6 +14,11 @@
 // Wound decals (decal_fade): Willie_BP spawns each wound decal with SetFadeScreenSize(0), so it is drawn at any
 // distance, for its 120 s. The mod gives those decals a fade size of 0.001 of the screen: a decal fades out only when it
 // is about a pixel across.
+//
+// Console values (since 0.7.3), each read once, set while wanted, put back when not (only if it still holds what this
+// mod set): shadow_cache keeps r.Shadow.CacheWholeSceneShadows at the engine's default 1 if something turned it off;
+// lumen_hwrt=0 (r.Lumen.HardwareRayTracing 0), lumen_probe_downsample=N and indoor_clouds=0 (r.VolumetricCloud 0 on the
+// cellar, lord's hall and tavern maps) are look changes, off unless asked for.
 #pragma once
 #include "core/perf_core.h"
 #include "ue/engine.h"
@@ -30,7 +35,7 @@ class RenderFixes {
 public:
     explicit RenderFixes(const core::Settings& s) : s_(s) {}   // s is read on every pass: the menu changes it live
     using Console = void (*)(ue::UObject* worldContext, const char* command);
-    void Pass(ue::UObject* gameMode, Console console);
+    void Pass(ue::UObject* gameMode, Console console, const std::vector<ue::UObject*>& fighters);
     void SetActive(bool on) { active_ = on; }   // false: everything put back on the next pass (the A/B key)
     RenderCounts Counts() const { return counts_; }
 
@@ -40,6 +45,12 @@ private:
     struct Decal { int32_t index = -1; ue::UClass* cls = nullptr; };
     bool Prepare();
     void SkinCache(ue::UObject* gameMode, Console console);
+    void Cvars(ue::UObject* gameMode, Console console);
+    bool IndoorMap(ue::UObject* gameMode);
+    // A console value: the game's (read once), and what this mod set (kNone: nothing).
+    static constexpr int kNone = -0x7fffffff;
+    struct CvarRule { const char* cvar; int original = kNone; bool read = false, readable = false; int set = kNone; int logs = 0; };
+    void Apply(CvarRule& r, bool want, int value, ue::UObject* gameMode, Console console);
     void Invisible(const std::vector<ue::UObject*>& fighters);
     void Decals(const std::vector<ue::UObject*>& fighters);
     std::vector<ue::UObject*> Components(ue::UObject* actor, ue::UClass* cls);
@@ -54,7 +65,7 @@ private:
     ue::UClass* willie_ = nullptr;
     int32_t willieIndex_ = -1;
     ue::UObject* statics_ = nullptr;
-    ue::PreparedCall allActors_, components_;
+    ue::PreparedCall components_;
     ue::UClass* meshClass_ = nullptr;
     ue::UClass* decalClass_ = nullptr;
     std::string rtParam_;          // SetVisibleInRayTracing's bool parameter ("" = not in this build)
@@ -64,8 +75,12 @@ private:
     std::unordered_map<ue::UObject*, Mesh> meshes_;           // meshes this mod changed
     std::unordered_map<ue::UObject*, int> fightersSeen_;      // fighter -> passes it has been seen on
     std::unordered_map<ue::UObject*, Decal> decals_;          // decals this mod gave a fade size (rebuilt every pass)
-    bool fighterLogged_ = false;
+    std::vector<ue::UClass*> loggedClasses_;   // fighter classes already described in the log (the hub mannequin, fighters)
     RenderCounts counts_;
+    CvarRule shadowCache_{"r.Shadow.CacheWholeSceneShadows"}, hwrt_{"r.Lumen.HardwareRayTracing"},
+        probe_{"r.Lumen.ScreenProbeGather.DownsampleFactor"}, clouds_{"r.VolumetricCloud"};
+    ue::PreparedCall levelName_;   // GameplayStatics.GetCurrentLevelName (its FString released by the engine on the next call)
+    bool levelNameTried_ = false;
 };
 
 }  // namespace hsp

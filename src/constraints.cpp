@@ -12,7 +12,7 @@ namespace {
 using NativeFn = void (*)(UObject* context, void* stack, void* result);
 using StepFn = void (*)(void* frame, UObject* context, void* result);   // FFrame::Step (this = the frame)
 constexpr uint32_t kFuncNative = 0x400;
-constexpr uint8_t kEndFunctionParms = 0x16;
+constexpr uint8_t kEndFunctionParms = 0x16, kFloatConst = 0x1E, kByteConst = 0x24;   // UE 5.4 EExprToken
 // FFrame (UE 5.4): FOutputDevice (0x10), Node, Object, Code. FFrame::Step's first instruction reads Code at +0x20.
 constexpr size_t kFrameNode = 0x10, kFrameObject = 0x18, kFrameCode = 0x20;
 
@@ -77,7 +77,7 @@ void Run(Kind k, UObject* context, void* stack, void* result) {
     if (!g_on.load(std::memory_order_relaxed) || !context || !code || !FrameOk(frame)) return orig(context, stack, result);
     g_calls.fetch_add(1, std::memory_order_relaxed);
     UObject* const obj = *reinterpret_cast<UObject**>(frame + kFrameObject);
-    uint8_t* const start = code;
+    uint8_t* const start = code;   // only for a call laid out differently
     alignas(16) uint8_t a[3][16] = {};
     const int n = k == kDrive ? 3 : 2;
     for (int i = 0; i < n; ++i) g_step(frame, obj, a[i]);
@@ -86,8 +86,25 @@ void Run(Kind k, UObject* context, void* stack, void* result) {
         g_skipped.fetch_add(1, std::memory_order_relaxed);
         return;
     }
-    code = start;   // the original reads the parameters again
+    if (*code != kEndFunctionParms) {   // not the call this mod knows: the original reads the parameters again
+        code = start;
+        return orig(context, stack, result);
+    }
+    // Changed: the original runs on the values already read, given back as constants, so each Blueprint argument is
+    // evaluated once (the audit's P1-2). The game's code then continues after its own EX_EndFunctionParms.
+    uint8_t lits[3 * 5 + 1];
+    size_t at = 0;
+    for (int i = 0; i < n; ++i) {
+        const bool byte = k != kDrive && i == 0;
+        lits[at++] = byte ? kByteConst : kFloatConst;
+        std::memcpy(lits + at, a[i], byte ? 1 : 4);
+        at += byte ? 1 : 4;
+    }
+    lits[at++] = kEndFunctionParms;
+    uint8_t* const after = code + 1;
+    code = lits;
     orig(context, stack, result);
+    code = after;
 }
 
 template <int K> void Thunk(UObject* context, void* stack, void* result) { Run(Kind(K), context, stack, result); }

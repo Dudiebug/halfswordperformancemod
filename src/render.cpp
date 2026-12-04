@@ -17,6 +17,7 @@ constexpr const char* kInvisible = "Invisible_Mat";
 constexpr float kDecalFade = 0.001f;
 constexpr const char* kSkinLimit = "r.SkinCache.SceneMemoryLimitInMB";
 constexpr int kSettlePasses = 8;   // 2 s
+constexpr size_t kLoggedClasses = 3;   // the one-time fighter log: the hub mannequin and the fight's fighter classes
 
 bool Alive(UObject* o) { return o && !IsGarbage(o); }
 
@@ -33,7 +34,7 @@ int VideoMemoryMb() {
     using Create = HRESULT(WINAPI*)(REFIID, void**);
     auto create = reinterpret_cast<Create>(reinterpret_cast<void*>(GetProcAddress(dxgi, "CreateDXGIFactory1")));
     IDXGIFactory1* factory = nullptr;
-    if (!create || FAILED(create(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) || !factory) return 0;
+    if (!create || FAILED(create(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) || !factory) { FreeLibrary(dxgi); return 0; }
     SIZE_T best = 0;
     IDXGIAdapter1* adapter = nullptr;
     for (UINT i = 0; factory->EnumAdapters1(i, &adapter) != DXGI_ERROR_NOT_FOUND && i < 16; ++i) {
@@ -42,6 +43,7 @@ int VideoMemoryMb() {
         adapter->Release();
     }
     factory->Release();
+    FreeLibrary(dxgi);   // the game has its own reference: this only drops the one taken above
     return int(best / (1024 * 1024));
 }
 
@@ -70,7 +72,7 @@ bool RenderFixes::Prepare() {
         meshes_.clear();
         fightersSeen_.clear();
         decals_.clear();
-        fighterLogged_ = false;
+        loggedClasses_.clear();
     }
     if (prepared_) return !unusable_;
     willie_ = FindClass("Willie_BP_C");
@@ -80,7 +82,6 @@ bool RenderFixes::Prepare() {
     prepared_ = true;
     willieIndex_ = ObjectIndex(reinterpret_cast<UObject*>(willie_));
     statics_ = DefaultObject(reinterpret_cast<UClass*>(gs));
-    allActors_ = PreparedCall(reinterpret_cast<UClass*>(gs), "GetAllActorsOfClass", {"WorldContextObject", "ActorClass", "OutActors"});
     components_ = PreparedCall(actor, "K2_GetComponentsByClass", {"ComponentClass", "ReturnValue"});
     meshClass_ = FindClass("MeshComponent");
     decalClass_ = FindClass("DecalComponent");
@@ -98,7 +99,7 @@ bool RenderFixes::Prepare() {
     UFunction* fade = decalClass_ ? FindFunction(decalClass_, "SetFadeScreenSize") : nullptr;
     decalsOk_ = fade && FindProperty(fade, "NewFadeScreenSize") && FindProperty(decalClass_, "FadeScreenSize") &&
                 PropertySize(FindProperty(decalClass_, "FadeScreenSize")) == 4;
-    unusable_ = !allActors_.valid() || !components_.valid();
+    unusable_ = !components_.valid();
     HSP_LOG("render: components %s, invisible meshes %s (ray tracing %s), wound decals %s", unusable_ ? "MISSING" : "ok",
             meshesOk_ ? "ok" : "MISSING", rtParam_.empty() ? "MISSING" : "ok", decalsOk_ ? "ok" : "MISSING");
     return !unusable_;
@@ -147,6 +148,60 @@ void RenderFixes::SkinCache(UObject* gameMode, Console console) {
     counts_.skinCacheMb = now == skinTarget_ ? now : 0;
 }
 
+void RenderFixes::Apply(CvarRule& r, bool want, int value, UObject* gameMode, Console console) {
+    if (!r.read) {
+        if (!want) return;   // never wanted yet: not even read
+        r.read = true;
+        r.readable = ReadConsoleInt(r.cvar, r.original);
+        HSP_LOG("render: %s is %s", r.cvar, r.readable ? std::to_string(r.original).c_str() : "not readable (left alone)");
+    }
+    if (!r.readable) return;
+    int now = 0;
+    if (!ReadConsoleInt(r.cvar, now)) return;
+    char cmd[96];
+    if (want) {
+        if (now == value) { if (r.set == kNone && now != r.original) r.set = value; return; }
+        if (r.set != kNone && now != r.set) {   // something else changed it after this mod did: theirs from now on
+            if (r.logs++ < 3) HSP_LOG("render: %s changed to %d by the game; set to %d again", r.cvar, now, value);
+        }
+        std::snprintf(cmd, sizeof cmd, "%s %d", r.cvar, value);
+        console(gameMode, cmd);
+        r.set = value;
+        if (r.logs++ < 6) HSP_LOG("render: %s %d -> %d", r.cvar, now, value);
+    } else if (r.set != kNone) {
+        if (now == r.set) {
+            std::snprintf(cmd, sizeof cmd, "%s %d", r.cvar, r.original);
+            console(gameMode, cmd);
+            if (r.logs++ < 6) HSP_LOG("render: %s back to the game's %d", r.cvar, r.original);
+        }
+        r.set = kNone;
+    }
+}
+
+bool RenderFixes::IndoorMap(UObject* gameMode) {
+    if (!levelNameTried_) {
+        levelNameTried_ = true;
+        if (UObject* gs = FindObject("GameplayStatics", "Class"))
+            levelName_ = PreparedCall(reinterpret_cast<UClass*>(gs), "GetCurrentLevelName", {"WorldContextObject", "bRemovePrefixString", "ReturnValue"});
+        if (!levelName_.valid()) HSP_LOG("render: GetCurrentLevelName MISSING; indoor_clouds does nothing");
+    }
+    UObject* gs = FindObject("GameplayStatics", "Class");
+    UObject* cdo = gs ? DefaultObject(reinterpret_cast<UClass*>(gs)) : nullptr;
+    if (!levelName_.valid() || !cdo) return false;
+    levelName_.put<UObject*>(0, gameMode).put<bool>(1, true);
+    if (!levelName_.invoke(cdo)) return false;
+    const FStringArg name = levelName_.take<FStringArg>(2);
+    const std::string level = ReadFString(&name);
+    return level == "Map_Arena_Cellar" || level == "Map_Arena_LordsHall" || level == "Map_Hub_Tavern_Frank";
+}
+
+void RenderFixes::Cvars(UObject* gameMode, Console console) {
+    Apply(shadowCache_, active_ && s_.shadowCache, 1, gameMode, console);
+    Apply(hwrt_, active_ && !s_.lumenHwrt, 0, gameMode, console);
+    Apply(probe_, active_ && s_.lumenProbeDownsample > 0, s_.lumenProbeDownsample, gameMode, console);
+    Apply(clouds_, active_ && !s_.indoorClouds && IndoorMap(gameMode), 0, gameMode, console);
+}
+
 bool RenderFixes::AllInvisible(UObject* comp, std::string* names) {
     Call n(comp, "GetNumMaterials");
     const int32_t count = n.valid() && n.invoke() ? n.get<int32_t>("ReturnValue") : 0;
@@ -166,9 +221,9 @@ void RenderFixes::Restore(UObject* comp, const Mesh& m) {
     if (m.rt && !rtParam_.empty()) Call(comp, "SetVisibleInRayTracing").set<bool>(rtParam_, true).invoke();
 }
 
-// Once, the first fighter: every mesh with what it draws, so the owner's log shows what the fix found.
+// Once per fighter class (up to kLoggedClasses): every mesh with what it draws, so the owner's log shows what the fix found.
 void RenderFixes::LogFighter(UObject* fighter, const std::vector<UObject*>& meshes) {
-    fighterLogged_ = true;
+    loggedClasses_.push_back(ClassOf(fighter));
     int shown = 0;
     for (UObject* c : meshes) {
         if (!Alive(c) || shown >= 48) continue;
@@ -201,7 +256,9 @@ void RenderFixes::Invisible(const std::vector<UObject*>& fighters) {
         passes = it == fightersSeen_.end() ? 1 : it->second + (it->second <= kSettlePasses);
         if (passes != kSettlePasses) continue;
         const std::vector<UObject*> meshes = Components(f, meshClass_);
-        if (!fighterLogged_) LogFighter(f, meshes);
+        if (loggedClasses_.size() < kLoggedClasses &&
+            std::find(loggedClasses_.begin(), loggedClasses_.end(), ClassOf(f)) == loggedClasses_.end())
+            LogFighter(f, meshes);
         const auto* worn = static_cast<TArrayRaw*>(FieldPtr(f, "Worn Armor"));
         const std::vector<UObject*> armour = worn && worn->data && worn->num > 0 && worn->num <= 256
                                                  ? std::vector<UObject*>(worn->data, worn->data + worn->num) : std::vector<UObject*>{};
@@ -247,15 +304,10 @@ void RenderFixes::Decals(const std::vector<UObject*>& fighters) {
     counts_.decals = int(decals_.size());
 }
 
-void RenderFixes::Pass(UObject* gameMode, Console console) {
+void RenderFixes::Pass(UObject* gameMode, Console console, const std::vector<UObject*>& fighters) {
     SkinCache(gameMode, console);
+    Cvars(gameMode, console);
     if (!Prepare()) return;
-    allActors_.put<UObject*>(0, gameMode).put<UClass*>(1, willie_);
-    if (!allActors_.invoke(statics_)) return;
-    const TArrayRaw found = allActors_.take<TArrayRaw>(2);
-    std::vector<UObject*> fighters;
-    for (int32_t i = 0; found.data && i < found.num; ++i)
-        if (Alive(found.data[i])) fighters.push_back(found.data[i]);
     Invisible(fighters);
     Decals(fighters);
 }

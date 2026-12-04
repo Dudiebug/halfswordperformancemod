@@ -20,20 +20,31 @@
 
 namespace hsp {
 
-struct ArmorCounts { int fighters = 0, pieces = 0, leader = 0, shadowOff = 0, rtOff = 0, bodyBounds = 0, headLeader = 0, uroOff = 0; };
+struct ArmorCounts { int fighters = 0, pieces = 0, leader = 0, shadowOff = 0, rtOff = 0, bodyBounds = 0, headLeader = 0, uroOff = 0;
+                     // since the start: passes a fighter was left alone (armour changing), pieces left alone while painted,
+                     // pieces let go of the body's pose within the frame they left it
+                     int64_t busySkips = 0, paintSkips = 0, fastLetGo = 0;
+                     int hairOff = 0; };
 
 class ArmorFixes {
 public:
     explicit ArmorFixes(const core::Settings& s) : s_(s) {}   // s is read on every pass: the menu changes it live
-    // gameMode: the ticking BP_HalfSwordGameMode_C (world context). Cheap when there is nothing new.
-    void Pass(ue::UObject* gameMode);
+    // gameMode: the ticking BP_HalfSwordGameMode_C (world context); fighters: this pass's live Willie_BP_C actors.
+    // Cheap when there is nothing new.
+    void Pass(ue::UObject* gameMode, const std::vector<ue::UObject*>& fighters);
+    // Every frame: a fighter whose Worn Armor got shorter since the last look has the pieces that left it let go of
+    // the body's pose now, not at the next pass (a cut-off helmet otherwise stays on the neck for up to 250 ms).
+    void Frame();
     void SetActive(bool on) { active_ = on; }   // false: every fix undone on the next pass (the A/B key)
     bool Active() const { return active_; }
     ArmorCounts Counts() const { return counts_; }
 
 private:
     // scale: the game's BoundsScale, 0 = untouched. rtOff: this mod took the piece out of ray tracing.
-    struct Piece { bool leader = false; bool shadowOff = false; bool rtOff = false; float scale = 0; };
+    // index/cls: the piece's object array slot and class when first seen, so a piece that is gone (freed and its memory
+    // reused) is recognised without reading it. fighter: the fighter it was worn by.
+    struct Piece { bool leader = false; bool shadowOff = false; bool rtOff = false; float scale = 0;
+                   int32_t index = -1; ue::UClass* cls = nullptr; ue::UObject* fighter = nullptr; };
     // A fighter's own meshes. scale/tick: the body's BoundsScale and VisibilityBasedAnimTickOption before this mod
     // changed them (0 / -1 = untouched). follower: the SK_Skeleton made to follow the body.
     // uro: the fighter's skeletal meshes whose update rate optimisation this mod turned off (object, its array slot).
@@ -46,6 +57,22 @@ private:
     void FixBody(ue::UObject* body, Body& rec);
     void FixFollower(ue::UObject* fighter, ue::UObject* body, Body& rec);
     void FixUro(ue::UObject* fighter, Body& rec);
+    bool PieceAlive(ue::UObject* piece, const Piece& rec) const;
+    ue::UObject* Parent(ue::UObject* comp) const;
+    // The game is changing this fighter's armour (dismemberment, armour swap or set-up in progress): leave it alone.
+    bool Busy(ue::UObject* fighter) const;
+    // Meshes the game's vertex paint tasks are working on for this fighter right now (worker threads read their bones).
+    std::vector<ue::UObject*> Painting(ue::UObject* fighter);
+    void LetGo(ue::UObject* piece, Piece& rec);
+    struct Watched { ue::UObject* fighter; int32_t index; ue::UClass* cls; int32_t worn; };
+    // helmet_hair: a fighter's hair (GroomComponent) this mod stopped while a helmet hides it.
+    struct Hair { int32_t index = -1; ue::UClass* cls = nullptr; };
+    void HelmetHair(ue::UObject* fighter);
+    void HairOn(ue::UObject* hair);
+    bool HairVisible(ue::UObject* hair) const;
+    std::unordered_map<ue::UObject*, Hair> hair_;
+    ue::FProperty* visibleProp_ = nullptr;   // SceneComponent bVisible
+    bool hairOk_ = false;
 
     const core::Settings& s_;
     bool active_ = true;
@@ -53,7 +80,15 @@ private:
     ue::UClass* willie_ = nullptr;
     int32_t willieIndex_ = -1;          // its object array slot: a level change that unloads the class prepares again
     ue::UObject* statics_ = nullptr;    // GameplayStatics CDO
-    ue::PreparedCall allActors_;        // GetAllActorsOfClass, its output array reused (released by the engine)
+    int32_t wornOffset_ = -1;           // Willie_BP_C "Worn Armor" (TArray)
+    int32_t parentOffset_ = -1;         // SceneComponent AttachParent (read directly instead of calling GetAttachParent)
+    std::vector<ue::FProperty*> busyProps_;   // the game's three "in process" bools (those this build has)
+    int32_t paintCompOffset_ = -1;      // Willie_BP_C BPC_RuntimeVertexPaintAndDetectionComponent
+    ue::UClass* paintClass_ = nullptr;  // that component's class, for the prepared call below
+    ue::PreparedCall paintTasks_;       // GetCurrentTasksMeshComponents (ReturnValue: TArray<UPrimitiveComponent*>)
+    bool paintOk_ = false;
+    std::vector<Watched> watched_;      // last pass's fighters and their Worn Armor length, for Frame
+    int64_t busySkips_ = 0, paintSkips_ = 0, fastLetGo_ = 0;
     // Pieces seen on the last pass. Rebuilt every pass from the fighters' own Worn Armor arrays, so a destroyed piece
     // is dropped without ever being read.
     std::unordered_map<ue::UObject*, Piece> pieces_;

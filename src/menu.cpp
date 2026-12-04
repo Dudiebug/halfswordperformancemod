@@ -202,7 +202,7 @@ UObject* Menu::PlayerController(UObject* gameMode) {
 
 bool Menu::Attach(UObject* gameMode) {
     (void)gameMode;
-    if (hud_ && ObjectAt(hudIndex_) == hud_ && CallBool(hud_, "IsInViewport")) return built_ || Build();
+    if (hud_ && ObjectAt(hudIndex_) == hud_ && !IsGarbage(hud_) && CallBool(hud_, "IsInViewport")) return built_ || Build();
     hud_ = nullptr;
     hudIndex_ = -1;
     canvas_ = nullptr;
@@ -321,7 +321,7 @@ void Menu::Open(UObject* gameMode) {
 
 void Menu::Close(UObject* gameMode) {
     open_ = false;
-    if (hud_ && ObjectAt(hudIndex_) == hud_) {
+    if (hud_ && ObjectAt(hudIndex_) == hud_ && !IsGarbage(hud_)) {
         SetVis(w_.root, kCollapsed);
         if (hudVis_ == kHitTestInvisible) SetVis(hud_, kHitTestInvisible);
         if (canvasVis_ == kHitTestInvisible) SetVis(canvas_, kHitTestInvisible);
@@ -435,7 +435,7 @@ MenuAction Menu::Tick(UObject* gameMode, core::Settings& s, const MenuInfo& info
     // The game swapped or dropped its HUD (a respawn, a new round, back to the main menu): the panel went with it.
     const bool due = NowMs() >= nextInfoMs_;   // the stats line and the HUD check run 4 times a second
     if (due) nextInfoMs_ = NowMs() + 250;
-    if (ObjectAt(hudIndex_) != hud_ || (due && !CallBool(hud_, "IsInViewport"))) {
+    if (ObjectAt(hudIndex_) != hud_ || IsGarbage(hud_) || (due && !CallBool(hud_, "IsInViewport"))) {
         HSP_LOG("menu: the HUD left the screen; closing");
         hud_ = nullptr;
         Close(gameMode);

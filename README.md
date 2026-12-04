@@ -41,6 +41,12 @@ combat changes. Every performance fix is on by default; the F9 menu turns each o
 - **Joint settings that did not change are skipped.** While a weapon is held, the game sets the hand and weapon
   joints' limits and drive every frame, nearly always to the values they already have. The mod skips those calls
   when the values are exactly the same; any change goes through as before.
+- **Fixes a game crash on hard hits.** The game could crash at `HalfSwordUE5-Win64-Shipping.exe+0x11533B1`, often on
+  a hard hit, or at `+0x373890A` / `+0x373891C`. Something joins or leaves the list the engine works through at the
+  end of each frame while it is going through it. The mod replaces that walk with its own, which works from a copy of
+  the list and checks each entry is still in it before using it; entries added meanwhile are handled in a second
+  pass. `frame_end_fix=0` in `HSPerf.ini` turns it off; `frame_end_drain=0` keeps only the older, smaller fix (the
+  loop's end check).
 - **Optional: no blood or dent painting.** Off by default (blood stays); this is the game's own switch.
 - **Frame time counters** on a key, and a performance line in `HSPerf.log` that also splits the CPU time between the
   game, render and RHI threads, and says when the frame is waiting on the GPU (or a frame cap) instead.
@@ -128,6 +134,17 @@ A file from an older version is updated on the first start: the settings whose d
 | `corpse_anim` | 1 | A still corpse's animation driver pauses with it (needs `corpse_sleep`) |
 | `unchanged_joints` | 1 | Hand and weapon joint settings set to the values they already have are skipped |
 | `decal_fade` | 1 | Wound decals on a fighter fade once about a pixel across (the current game build puts them on the level instead, so none are changed) |
+| `frame_end_fix` | 1 | Fixes the crash at `exe+0x11533B1` (often on a hard hit); not in the menu, Ctrl + F9 turns it off with the other fixes |
+| `frame_end_drain` | 1 | `frame_end_fix` replaces the whole end-of-frame walk (also fixes `+0x373890A` / `+0x373891C`); 0: only its end check, as in 0.7.2 |
+| `corpse_still_speed` | 5 | How slow (cm/s) a corpse must be to count as lying still; a still corpse's bodies are also put to sleep |
+| `shadow_cache` | 1 | Lights' shadows keep what does not move between frames (the engine's default, kept on) |
+| `parallel_blend_physics` | 0 | Test: physics blending on worker threads too (needs `frame_end_fix`) |
+| `helmet_hair` | 0 | Test: hair hidden under a helmet stops simulating (other fighters only) |
+| `lumen_hwrt` | 1 | 0: Lumen lighting traced in software instead of hardware ray tracing (faster on some cards, looks different) |
+| `lumen_probe_downsample` | 0 | 0 as the game ships; else a coarser Lumen probe grid (e.g. 32; faster, softer lighting) |
+| `indoor_clouds` | 1 | 0: no volumetric clouds on the cellar, lord's hall and tavern maps (the sky is hardly seen there) |
+| `marker_spheres` | 1 | The ~226 damage marker spheres on each fighter use the body's bounds instead of working out their own (same result) |
+| `fixed_physics_step` | 0 | Test: physics in fixed 5 ms steps from the next level load (may feel different) |
 | `skip_empty_gamemode_tick` | 1 | Skips the game mode's empty per-frame Blueprint (about a microsecond a frame) |
 | `menu_key` | F9 | The settings menu key; with Ctrl the compare switch, with Ctrl + Shift the profiler (`none` for no key) |
 | `overlay_key` | F10 | The counters key (`none` for no key) |

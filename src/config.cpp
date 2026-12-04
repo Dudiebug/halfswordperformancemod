@@ -39,10 +39,13 @@ core::Settings LoadSettings() {
     // A file from an older version: written again with the new keys and defaults, so what it says is what runs.
     if (text.find("settings_version=" + std::to_string(core::kSettingsVersion)) == std::string::npos && WriteAll(path, core::SettingsIni(s)))
         HSP_LOG("config: HSPerf.ini updated to settings version %d (new defaults for the settings that changed)", core::kSettingsVersion);
-    HSP_LOG("config: enabled %d, armor_leader_pose %d, armor_bounds %d, shadow_trim %d (%.0f m), vertex_paint %d, cheaper_blood %d, idle_weapons %d, skip_empty_gamemode_tick %d, corpse_sleep %d, body_bounds %d, head_leader_pose %d, armor_ray_tracing %d, physics_islands %d (%d per worker), thread_scheduling %d, menu_key %s, overlay_key %s, log_seconds %d",
+    HSP_LOG("config: enabled %d, armor_leader_pose %d, armor_bounds %d, shadow_trim %d (%.0f m), vertex_paint %d, cheaper_blood %d, idle_weapons %d, skip_empty_gamemode_tick %d, corpse_sleep %d, body_bounds %d, head_leader_pose %d, armor_ray_tracing %d, physics_islands %d (%d per worker), thread_scheduling %d, frame_end_fix %d, menu_key %s, overlay_key %s, log_seconds %d",
             s.enabled, s.armorLeaderPose, s.armorBounds, s.shadowTrim, s.shadowTrimMeters, s.vertexPaint, s.cheaperBlood, s.idleWeapons, s.skipEmptyGameModeTick,
-            s.corpseSleep, s.bodyBounds, s.headLeaderPose, s.armorRayTracing, s.physicsIslands, s.islandMinPerWorker, s.threadScheduling, core::KeyName(s.menuKey).c_str(), core::KeyName(s.overlayKey).c_str(),
+            s.corpseSleep, s.bodyBounds, s.headLeaderPose, s.armorRayTracing, s.physicsIslands, s.islandMinPerWorker, s.threadScheduling, s.frameEndFix, core::KeyName(s.menuKey).c_str(), core::KeyName(s.overlayKey).c_str(),
             s.logSeconds);
+    HSP_LOG("config: skin_cache %d, invisible_meshes %d, corpse_anim %d, unchanged_joints %d, decal_fade %d, frame_end_drain %d, parallel_blend_physics %d, shadow_cache %d, helmet_hair %d, lumen_hwrt %d, lumen_probe_downsample %d, indoor_clouds %d, marker_spheres %d, fixed_physics_step %d, corpse_still_speed %g cm/s",
+            s.skinCache, s.invisibleMeshes, s.corpseAnim, s.unchangedJoints, s.decalFade, s.frameEndDrain, s.parallelBlendPhysics, s.shadowCache, s.helmetHair,
+            s.lumenHwrt, s.lumenProbeDownsample, s.indoorClouds, s.markerSpheres, s.fixedPhysicsStep, s.corpseStillSpeed);
     return s;
 }
 

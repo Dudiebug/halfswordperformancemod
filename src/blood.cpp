@@ -41,7 +41,8 @@ bool Contains(const uint8_t* b, int32_t from, int32_t to, const void* ptr) {
 
 bool BloodFixes::Prepare() {
     if (prepared_ && (ObjectAt(willieIndex_) != reinterpret_cast<UObject*>(willie_) ||
-                      ObjectAt(graphIndex_) != reinterpret_cast<UObject*>(graph_))) {
+                      ObjectAt(graphIndex_) != reinterpret_cast<UObject*>(graph_) ||
+                      IsGarbage(reinterpret_cast<UObject*>(willie_)) || IsGarbage(reinterpret_cast<UObject*>(graph_)))) {
         prepared_ = scanned_ = false;   // a new class (the old one's bytecode, patches included, is gone)
         patches_.clear();
         counts_ = {};

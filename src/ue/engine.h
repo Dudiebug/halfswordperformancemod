@@ -30,6 +30,8 @@ bool Init(int forceUnknownBuild = 0);
 bool SelfTest();                   // reflection layout checks; call once Kismet classes are loaded
 uint64_t BuildKey();               // PE TimeDateStamp << 32 | SizeOfImage
 bool KnownExe();                   // the exe is one kBuilds lists, so every address in the source is this exe's
+struct TextSection { uint8_t* at = nullptr; uintptr_t rva = 0; size_t size = 0; };
+TextSection Text();                // the exe's .text in memory (empty before Init)
 void* ProcessEventAddress();
 // The function at exe+rva when its bytes start with `prologue` (or, on a known exe, with another mod's hook jump); else nullptr.
 void* CheckedFunction(uintptr_t rva, const uint8_t* prologue, size_t prologueSize);
@@ -81,6 +83,8 @@ std::vector<FProperty*> StructProperties(const void* ustruct);                  
 UObject* FindStruct(const std::string& name);                                     // the UScriptStruct, or nullptr
 FProperty* StructMember(const UObject* scriptStruct, const std::string& member);  // nullptr when either is missing
 int32_t PropertyOffset(const FProperty* p);
+// An ArrayProperty's element property (its Inner), or nullptr for any other property or a layout this build does not have.
+FProperty* ArrayInner(const FProperty* p);
 int32_t PropertySize(const FProperty* p);           // ElementSize
 int32_t PropertyArrayDim(const FProperty* p);
 uint64_t PropertyFlags(const FProperty* p);         // EPropertyFlags

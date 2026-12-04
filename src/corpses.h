@@ -27,20 +27,27 @@ struct CorpseCounts { int dead = 0, tickOff = 0, animOff = 0; };
 class CorpseFixes {
 public:
     explicit CorpseFixes(const core::Settings& s) : s_(s) {}   // s is read on every pass: the menu changes it live
-    void Pass(ue::UObject* gameMode);   // every 250 ms: finds still corpses and turns their tick off
+    void Pass(const std::vector<ue::UObject*>& fighters);   // every 250 ms: finds still corpses and turns their tick off
     void Frame();                       // every frame: turns the tick back on for any of them that woke up
     void SetActive(bool on);            // false: every corpse this mod stopped ticks again (the A/B key)
     CorpseCounts Counts() const { return counts_; }
 
 private:
     // driver: the DriverSkeleton whose component tick this mod turned off (nullptr = none).
-    struct Off { ue::UObject* obj; int32_t index; ue::UClass* cls; ue::UObject* driver = nullptr; };
+    // speed: corpse_still_speed when the engine still called its bodies awake as it went still (0 = it was asleep);
+    // then it wakes on bodies (bones below) moving at twice that, not on the engine's awake flag.
+    // offPass: passes_ when its tick went off; bodyAsleep: the "body fell asleep" line was written.
+    struct Off { ue::UObject* obj; int32_t index; ue::UClass* cls; ue::UObject* driver = nullptr; double speed = 0;
+                 std::vector<ue::FName> bodyBones, driverBones; int offPass = 0; bool bodyAsleep = false; };
     // The values the tick still advances on a corpse. Equal on kStillPasses passes in a row = it has settled.
     // passes/logged: how long it has been watched, and how many "still ticking" lines it has had (the in-game check).
-    struct Snapshot { double v[6] = {}; int still = 0; int passes = 0; int logged = 0; };   // one per kWatched
+    // bodyBones/driverBones: the simulated bones of the body and the driver (corpse_still_speed only, found once).
+    struct Snapshot { double v[6] = {}; int still = 0; int passes = 0; int logged = 0;    // v: one per kWatched
+                      bool bonesKnown = false, byspeed = false; std::vector<ue::FName> bodyBones, driverBones; };
     bool Prepare();
     bool Settled(ue::UObject* f, Snapshot& snap, std::string& why);   // why: what keeps it awake
-    bool Awake(ue::UObject* f);
+    bool Awake(ue::UObject* f, const Off& o);
+    bool StillEnough(ue::UObject* f, Snapshot& snap, std::string& why);   // corpse_still_speed: awake bodies slow enough
     void Wake(Off& o, ue::UObject* f);
     void PauseDriver(Off& o, ue::UObject* f);
     void ResumeDriver(Off& o, ue::UObject* f);
@@ -50,15 +57,17 @@ private:
     const core::Settings& s_;
     bool active_ = true;
     bool prepared_ = false, unusable_ = false, driverOk_ = false;
+    bool sleepOk_ = false;   // PrimitiveComponent.PutAllRigidBodiesToSleep
     ue::UClass* willie_ = nullptr;
     int32_t willieIndex_ = -1;
     ue::UFunction* baseTick_ = nullptr;   // Willie_BP_C's own ReceiveTick
     ue::UObject* statics_ = nullptr;
-    ue::PreparedCall allActors_;
+    ue::PreparedCall velocity_;           // PrimitiveComponent.GetPhysicsLinearVelocity (corpse_still_speed)
     std::vector<Off> off_;
     std::unordered_map<ue::UObject*, Snapshot> watch_;   // dead fighters not asleep yet, rebuilt every pass
     CorpseCounts counts_;
     int logged_ = 0;   // "still ticking" lines this level (capped)
+    int passes_ = 0;   // passes this level
 };
 
 }  // namespace hsp

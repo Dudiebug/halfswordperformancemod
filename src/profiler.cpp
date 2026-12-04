@@ -110,7 +110,7 @@ size_t Install(UFunction* skipFn, void* skipFunc) {
     std::vector<std::pair<Hooked*, void*>> todo;
     for (int32_t i = 0; i < count; ++i) {
         UObject* o = ObjectAt(i);
-        if (!o) continue;
+        if (!o || IsGarbage(o)) continue;   // a function on its way out (an unloading level's) gets no stub
         UClass* c = ClassOf(o);
         if (!c || (c != kinds[0] && c != kinds[1] && c != kinds[2])) continue;
         UFunction* fn = reinterpret_cast<UFunction*>(o);

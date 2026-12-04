@@ -13,8 +13,11 @@ namespace hsp::core {
 
 // HSPerf.ini files written before this version keep their own value for every key except the ones whose default
 // changed with it (armor_bounds, shadow_trim and skip_empty_gamemode_tick in 2; island_min_per_worker, when it was the old
-// default 16, in 3): those take the new default.
-constexpr int kSettingsVersion = 3;
+// default 16, in 3): those take the new default. 4 changed no default: it adds frame_end_fix, and an older file is written
+// again so the new line shows in it. 5 adds frame_end_drain, parallel_blend_physics, shadow_cache, helmet_hair,
+// lumen_hwrt, lumen_probe_downsample, indoor_clouds and fixed_physics_step, and makes corpse_still_speed 5 by default
+// (an older file had no line for it, which meant off).
+constexpr int kSettingsVersion = 5;
 
 struct Settings {
     bool enabled = true;
@@ -38,10 +41,26 @@ struct Settings {
     bool corpseAnim = true;          // a still corpse's animation driver (DriverSkeleton) stops ticking with it
     bool unchangedJoints = true;     // a joint limit or drive set to the values it already has is not set again
     bool decalFade = true;           // wound decals fade out when about a pixel across (the game: never)
+    bool frameEndFix = true;         // the engine's end-of-frame loop no longer runs past its set (crash exe+0x11533B1)
+    bool frameEndDrain = true;       // INI only: frame_end_fix replaces the whole walk (v2); 0 = only its exit test (v1)
+    // INI only, 0 = the game's own value: thread_scheduling no longer forces a.ParallelBlendPhysics on (1 = it does,
+    // as 0.6.0-0.7.2 did). Set only while frame_end_fix is in place.
+    bool parallelBlendPhysics = false;
+    bool shadowCache = true;         // point-light shadows cache what does not move (r.Shadow.CacheWholeSceneShadows, the engine's default)
+    bool helmetHair = false;         // test: hair hidden under a helmet stops simulating and ticking (NPCs only)
+    bool lumenHwrt = true;           // false: Lumen traces in software instead of with hardware ray tracing (looks different)
+    int lumenProbeDownsample = 0;    // 0 = the game's; else r.Lumen.ScreenProbeGather.DownsampleFactor (looks different)
+    bool indoorClouds = true;        // false: no volumetric clouds on the cellar, lord's hall and tavern maps
+    bool markerSpheres = true;       // the damage marker spheres take their bounds from the body (no own bounds update)
+    bool fixedPhysicsStep = false;   // test: physics in fixed 5 ms steps (async), from the next level load (feels different)
     int overlayKey = 0x79;           // virtual key (VK_F10): stat fps / stat unit on and off
     int menuKey = 0x78;              // virtual key (VK_F9): the settings menu
     int logSeconds = 10;             // a perf line every N seconds (0 = never)
     int forceUnknownBuild = 0;
+    // INI only, 0 = off: with corpse_sleep, a corpse whose simulated bodies all move slower than this (cm/s) counts as
+    // still even while the engine still calls them awake; its bodies are then put to sleep and its tick stops, and it
+    // ticks again when one moves at twice that or the engine wakes it.
+    double corpseStillSpeed = 5;
 };
 
 inline std::string Trim(const std::string& s) {
@@ -118,9 +137,20 @@ inline Settings ParseSettings(const std::string& text) {
         else if (k == "corpse_anim") s.corpseAnim = ParseBool(v, s.corpseAnim);
         else if (k == "unchanged_joints") s.unchangedJoints = ParseBool(v, s.unchangedJoints);
         else if (k == "decal_fade") s.decalFade = ParseBool(v, s.decalFade);
+        else if (k == "frame_end_fix") s.frameEndFix = ParseBool(v, s.frameEndFix);
+        else if (k == "frame_end_drain") s.frameEndDrain = ParseBool(v, s.frameEndDrain);
+        else if (k == "parallel_blend_physics") s.parallelBlendPhysics = ParseBool(v, s.parallelBlendPhysics);
+        else if (k == "shadow_cache") s.shadowCache = ParseBool(v, s.shadowCache);
+        else if (k == "helmet_hair") s.helmetHair = ParseBool(v, s.helmetHair);
+        else if (k == "lumen_hwrt") s.lumenHwrt = ParseBool(v, s.lumenHwrt);
+        else if (k == "lumen_probe_downsample") { const int n = std::atoi(v.c_str()); if (n >= 0 && n <= 64) s.lumenProbeDownsample = n; }
+        else if (k == "indoor_clouds") s.indoorClouds = ParseBool(v, s.indoorClouds);
+        else if (k == "marker_spheres") s.markerSpheres = ParseBool(v, s.markerSpheres);
+        else if (k == "fixed_physics_step") s.fixedPhysicsStep = ParseBool(v, s.fixedPhysicsStep);
         else if (k == "overlay_key") s.overlayKey = ParseKey(v, s.overlayKey);
         else if (k == "menu_key") s.menuKey = ParseKey(v, s.menuKey);
         else if (k == "log_seconds") { const int n = std::atoi(v.c_str()); if (n >= 0 && n <= 3600) s.logSeconds = n; }
+        else if (k == "corpse_still_speed") { const double c = std::atof(v.c_str()); if (c >= 0 && c <= 100) s.corpseStillSpeed = c; }
         else if (k == "force_unknown_build") { const int n = std::atoi(v.c_str()); if (n >= 0 && n <= 2) s.forceUnknownBuild = n; }
     }
     if (version < 2) {
@@ -199,6 +229,31 @@ inline std::string SettingsIni(const Settings& s) {
     t += std::string("unchanged_joints=") + b(s.unchangedJoints) + "\n";
     t += "; Wound decals fade out when they are about a pixel across (the game draws them at any distance).\n";
     t += std::string("decal_fade=") + b(s.decalFade) + "\n";
+    t += "; Fixes a game crash (often on a hard hit): the engine's end-of-frame loop ran past the end of its list when a\n";
+    t += "; part joined the list mid-way. Nothing else changes.\n";
+    t += std::string("frame_end_fix=") + b(s.frameEndFix) + "\n";
+    t += "; 1: the fix runs the loop from a copy of its list, so a part added or removed mid-way is handled too (v2);\n";
+    t += "; 0: it only stops the loop at the list's real end (v1, as in 0.7.2).\n";
+    t += std::string("frame_end_drain=") + b(s.frameEndDrain) + "\n";
+    t += "; With thread_scheduling: 1 also runs physics blending on worker threads (as 0.6.0-0.7.2 did); 0 leaves it as the\n";
+    t += "; game has it.\n";
+    t += std::string("parallel_blend_physics=") + b(s.parallelBlendPhysics) + "\n";
+    t += "; Point-light shadows keep what does not move between frames (the engine's default; only set if something turned it off).\n";
+    t += std::string("shadow_cache=") + b(s.shadowCache) + "\n";
+    t += "; Test: hair hidden under a helmet (fighters other than you) stops simulating until the helmet comes off.\n";
+    t += std::string("helmet_hair=") + b(s.helmetHair) + "\n";
+    t += "; 0: Lumen lighting and reflections trace in software instead of with the GPU's ray tracing (faster on many\n";
+    t += "; cards; looks a little different). 1 = as the game ships.\n";
+    t += std::string("lumen_hwrt=") + b(s.lumenHwrt) + "\n";
+    t += "; Lumen's screen probe spacing in pixels (0 = the game's; 32 = half as many probes: faster, softer lighting).\n";
+    t += "lumen_probe_downsample=" + std::to_string(s.lumenProbeDownsample) + "\n";
+    t += "; 0: no volumetric clouds on the cellar, lord's hall and tavern maps (indoors; clouds seen through an opening go).\n";
+    t += std::string("indoor_clouds=") + b(s.indoorClouds) + "\n";
+    t += "; The ~226 damage marker spheres on each fighter use the body's bounds instead of working out their own (same result).\n";
+    t += std::string("marker_spheres=") + b(s.markerSpheres) + "\n";
+    t += "; Test: physics runs in fixed 5 ms steps on its own thread from the next level load (fewer steps above 40 fps;\n";
+    t += "; fights may feel different).\n";
+    t += std::string("fixed_physics_step=") + b(s.fixedPhysicsStep) + "\n";
     t += "; Opens the settings menu. Ctrl + this key turns the mod's fixes off and on, to compare; Ctrl + Shift + this key\n";
     t += "; starts a profile, and again stops it; Ctrl + Alt + this key runs the scheduling bench.\n";
     t += "menu_key=" + KeyName(s.menuKey) + "\n";
@@ -206,6 +261,13 @@ inline std::string SettingsIni(const Settings& s) {
     t += "overlay_key=" + KeyName(s.overlayKey) + "\n";
     t += "; A performance line in HSPerf.log every N seconds (0 = never).\n";
     t += "log_seconds=" + std::to_string(s.logSeconds) + "\n";
+    {
+        char speed[32];
+        snprintf(speed, sizeof speed, "%g", s.corpseStillSpeed);
+        t += "; With corpse_sleep: corpses whose bodies all move slower than this (cm/s) count as still and are put to sleep\n";
+        t += "; (0 = only when the engine says they are asleep).\n";
+        t += std::string("corpse_still_speed=") + speed + "\n";
+    }
     if (s.forceUnknownBuild) t += "force_unknown_build=" + std::to_string(s.forceUnknownBuild) + "\n";
     return t;
 }
