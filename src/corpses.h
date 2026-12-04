@@ -57,11 +57,14 @@ private:
     const core::Settings& s_;
     bool active_ = true;
     bool prepared_ = false, unusable_ = false, driverOk_ = false;
-    bool sleepOk_ = false;   // PrimitiveComponent.PutAllRigidBodiesToSleep
+    bool sleepOk_ = false;   // PrimitiveComponent.PutRigidBodyToSleep found
     ue::UClass* willie_ = nullptr;
     int32_t willieIndex_ = -1;
     ue::UFunction* baseTick_ = nullptr;   // Willie_BP_C's own ReceiveTick
     ue::UObject* statics_ = nullptr;
+    ue::PreparedCall sleep_;              // PrimitiveComponent.PutRigidBodyToSleep(BoneName): the build has no PutAllRigidBodiesToSleep
+    ue::PreparedCall awake_;              // PrimitiveComponent.IsAnyRigidBodyAwake (every frame per sleeping corpse)
+    bool BodyAwake(ue::UObject* mesh);
     ue::PreparedCall velocity_;           // PrimitiveComponent.GetPhysicsLinearVelocity (corpse_still_speed)
     std::vector<Off> off_;
     std::unordered_map<ue::UObject*, Snapshot> watch_;   // dead fighters not asleep yet, rebuilt every pass

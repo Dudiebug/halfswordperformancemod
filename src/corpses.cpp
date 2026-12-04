@@ -139,11 +139,13 @@ bool CorpseFixes::Prepare() {
     UClass* actor = FindClass("Actor");
     UClass* timeline = FindClass("TimelineComponent");
     velocity_ = prim ? PreparedCall(prim, "GetPhysicsLinearVelocity", {"BoneName", "ReturnValue"}) : PreparedCall();
+    awake_ = prim ? PreparedCall(prim, "IsAnyRigidBodyAwake", {"ReturnValue"}) : PreparedCall();
     const bool fnOk = prim && FindFunction(prim, "IsAnyRigidBodyAwake") && actor && FindFunction(actor, "SetActorTickEnabled") &&
                       FindProperty(FindFunction(actor, "SetActorTickEnabled"), "bEnabled") && FindFunction(actor, "IsActorTickEnabled") &&
                       timeline && FindFunction(timeline, "IsPlaying");
     unusable_ = !baseTick_ || !propsOk || !fnOk;
-    sleepOk_ = prim && FindFunction(prim, "PutAllRigidBodiesToSleep");
+    sleep_ = prim ? PreparedCall(prim, "PutRigidBodyToSleep", {"BoneName"}) : PreparedCall();
+    sleepOk_ = sleep_.valid();
     UClass* comp = FindClass("ActorComponent");
     UFunction* setTick = comp ? FindFunction(comp, "SetComponentTickEnabled") : nullptr;
     FProperty* tonus = FindProperty(willie_, "All Body Tonus");
@@ -157,6 +159,12 @@ bool CorpseFixes::Prepare() {
 }
 
 // The ragdoll (or the animation driver) has a body awake, or the fighter is no longer dead: its tick has work to do.
+// The audit's P2-3: resolved once; the plain call only if that failed.
+bool CorpseFixes::BodyAwake(UObject* mesh) {
+    if (!awake_.valid()) return CallBool(mesh, "IsAnyRigidBodyAwake");
+    return awake_.invoke(mesh) && awake_.take<bool>(0);
+}
+
 bool CorpseFixes::Awake(UObject* f, const Off& o) {
     bool ded = false;
     if (!GetBool(f, "DED", ded) || !ded) return true;
@@ -166,8 +174,8 @@ bool CorpseFixes::Awake(UObject* f, const Off& o) {
     if (o.speed > 0)   // went still by speed: a hit, a kick or a weapon landing on it speeds a body up
         return Fastest(velocity_, body, o.bodyBones) >= 2 * o.speed ||
                (Alive(driver) && Fastest(velocity_, driver, o.driverBones) >= 2 * o.speed);
-    if (CallBool(body, "IsAnyRigidBodyAwake")) return true;
-    return Alive(driver) && CallBool(driver, "IsAnyRigidBodyAwake");
+    if (BodyAwake(body)) return true;
+    return Alive(driver) && BodyAwake(driver);
 }
 
 // The engine still calls a body awake: with corpse_still_speed, still enough when every simulated body of the body
@@ -202,8 +210,8 @@ bool CorpseFixes::Settled(UObject* f, Snapshot& snap, std::string& why) {
     // Before the bodies: the simulated bones are listed once (corpse_still_speed), after the death animation.
     UObject* death = Obj(f, "Death Timeline");
     if (Alive(death) && CallBool(death, "IsPlaying")) { why = "death timeline playing"; snap.still = 0; return false; }
-    const bool bodyAwake = CallBool(body, "IsAnyRigidBodyAwake");
-    const bool driverAwake = Alive(driver) && CallBool(driver, "IsAnyRigidBodyAwake");
+    const bool bodyAwake = BodyAwake(body);
+    const bool driverAwake = Alive(driver) && BodyAwake(driver);
     snap.byspeed = false;
     if (bodyAwake || driverAwake) {
         std::string slow;
@@ -303,9 +311,9 @@ void CorpseFixes::Pass(const std::vector<UObject*>& fighters) {
         if (o.speed <= 0) continue;
         UObject* body = Obj(f, "Mesh");
         UObject* driver = Obj(f, "DriverSkeleton");
-        if (!Alive(body) || CallBool(body, "IsAnyRigidBodyAwake")) continue;
+        if (!Alive(body) || BodyAwake(body)) continue;
         // The body alone is logged: the driver's bodies may never report asleep (kinematic ones count as awake).
-        const bool driverAwake = Alive(driver) && CallBool(driver, "IsAnyRigidBodyAwake");
+        const bool driverAwake = Alive(driver) && BodyAwake(driver);
         if (!o.bodyAsleep && logged_ < kMaxLogs) {
             ++logged_;
             HSP_LOG("corpses: %s body fell asleep %.1f s after its tick stopped (animation driver %s)", ObjectName(f).c_str(),
@@ -359,8 +367,15 @@ void CorpseFixes::Pass(const std::vector<UObject*>& fighters) {
             // wakes the bodies, and Frame turns the tick back on the same frame.
             int slept = 0;
             if (sleepOk_) {
-                for (UObject* m : {Obj(f, "Mesh"), Obj(f, "DriverSkeleton")})
-                    if (Alive(m) && Call(m, "PutAllRigidBodiesToSleep").invoke()) ++slept;
+                // One call per simulated bone (the bones measured above): this build has only the per-bone function.
+                const std::pair<UObject*, const std::vector<FName>*> meshes[] = {{Obj(f, "Mesh"), &o.bodyBones},
+                                                                                {Obj(f, "DriverSkeleton"), &o.driverBones}};
+                for (const auto& [m, bones] : meshes) {
+                    if (!Alive(m) || bones->empty()) continue;
+                    bool all = true;
+                    for (const FName& bone : *bones) all = sleep_.put<FName>(0, bone).invoke(m) && all;
+                    if (all) ++slept;
+                }
             }
             if (logged_ < kMaxLogs) {
                 ++logged_;

@@ -178,11 +178,12 @@ void MenuTick(UObject* gameMode) {
         const ArmorCounts c = g_armor->Counts();
         const WeaponCounts wc = g_weapons->Counts();
         const CorpseCounts cc = g_corpses->Counts();
-        char line[320];
+        char line[400];
         std::snprintf(line, sizeof line,
-                      "%.1f ms a frame (%.0f fps)   fighters %d (%d dead, %d asleep)   armour pieces %d (%d follow the body)   weapons %d (%d asleep)",
+                      "%.1f ms a frame (%.0f fps)   fighters %d (%d dead, %d asleep)   armour pieces %d (%d follow the body)   weapons %d (%d asleep)"
+                      "   crash fix %s",
                       g_tick.avgMs, g_tick.avgMs > 0 ? 1000.0 / g_tick.avgMs : 0.0, c.fighters, cc.dead, cc.tickOff, c.pieces, c.leader,
-                      wc.weapons, wc.tickOff);
+                      wc.weapons, wc.tickOff, g_frameEnd.Mode());
         info.stats = line;
     }
     switch (g_menu.Tick(gameMode, g_settings, info)) {
@@ -251,8 +252,8 @@ void OnGameTick(UObject* gameMode) {
                 std::lock_guard<std::mutex> lock(g_threadsMu);
                 cpu.swap(g_threadsLine);
             }
-            g_threadsAsk.store(g_tick.frames.Average(), std::memory_order_relaxed);
             const FrameEndCounts fe = g_frameEnd.Counts();
+            g_threadsAsk.store(g_tick.frames.Average(), std::memory_order_relaxed);
             HSP_LOG("perf: frames %zu avg %.1f ms p99 %.1f max %.1f | fighters %d (dead %d, tick off %d, anim off %d; bounds %d, skeleton follows %d, update every frame %d), "
                     "armour pieces %d (leader pose %d, shadow off %d, ray tracing off %d), weapons %d (tick off %d), cheaper blood (snapshot %d, footsteps %d), "
                     "physics (islands %d per worker, scheduling %s, marker spheres %d), skin cache %d MB, invisible meshes %d, wound decals fading %d, "

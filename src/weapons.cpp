@@ -31,6 +31,7 @@ bool WeaponFixes::Prepare() {
     weaponIndex_ = ObjectIndex(reinterpret_cast<UObject*>(weapon_));
     statics_ = DefaultObject(reinterpret_cast<UClass*>(gs));
     allActors_ = PreparedCall(reinterpret_cast<UClass*>(gs), "GetAllActorsOfClass", {"WorldContextObject", "ActorClass", "OutActors"});
+    if (UClass* prim = FindClass("PrimitiveComponent")) awake_ = PreparedCall(prim, "IsAnyRigidBodyAwake", {"ReturnValue"});
     baseTick_ = FindFunction(weapon_, "ReceiveTick");
     if (baseTick_ && OuterOf(reinterpret_cast<UObject*>(baseTick_)) != reinterpret_cast<UObject*>(weapon_)) baseTick_ = nullptr;
     const char* props[] = {"Parent Actors", "Last Parent", "Weapons With Disabled Collision", "Due Weapon Skill", "Just Parried Rate",
@@ -70,7 +71,13 @@ bool WeaponFixes::Idle(UObject* w) {
     const float* vol = Alive(sound) ? Field<float>(sound, "VolumeMultiplier") : nullptr;
     if (!vol || *vol != 0) return false;
     UObject* mesh = Obj(w, "BaseMesh");
-    return Alive(mesh) && !CallBool(mesh, "IsAnyRigidBodyAwake");
+    return Alive(mesh) && !BodyAwake(mesh);
+}
+
+// The audit's P2-3: resolved once (no name lookup or object checks per call); the plain call only if that failed.
+bool WeaponFixes::BodyAwake(UObject* mesh) {
+    if (!awake_.valid()) return CallBool(mesh, "IsAnyRigidBodyAwake");
+    return awake_.invoke(mesh) && awake_.take<bool>(0);
 }
 
 void WeaponFixes::Wake(UObject* w) {
@@ -94,7 +101,7 @@ void WeaponFixes::Frame() {
         UObject* w = Resolve(o);
         if (!w) return true;   // destroyed: nothing to undo
         UObject* mesh = Obj(w, "BaseMesh");
-        if (!Held(w) && Alive(mesh) && !CallBool(mesh, "IsAnyRigidBodyAwake")) return false;
+        if (!Held(w) && Alive(mesh) && !BodyAwake(mesh)) return false;
         Wake(w);
         return true;
     }), off_.end());

@@ -41,6 +41,8 @@ private:
     ue::UFunction* baseTick_ = nullptr;   // ModularWeaponBP_C's own ReceiveTick
     ue::UObject* statics_ = nullptr;
     ue::PreparedCall allActors_;
+    ue::PreparedCall awake_;              // PrimitiveComponent.IsAnyRigidBodyAwake, asked every frame per idle weapon
+    bool BodyAwake(ue::UObject* mesh);
     std::vector<Off> off_;                // weapons whose tick this mod turned off
     WeaponCounts counts_;
 };
