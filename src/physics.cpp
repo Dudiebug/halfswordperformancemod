@@ -216,14 +216,19 @@ void PhysicsFixes::FixedStep() {
 
 // Once per fighter class (up to kLoggedClasses), the first one wearing armour: what it has on its marker spheres, body and armour pieces, so their cost can be judged.
 bool PhysicsFixes::LogFighter(UObject* fighter, UObject* body) {
-    const auto* spheres = static_cast<TArrayRaw*>(FieldPtr(fighter, "Damage Marker Spheres"));
+    // Damage Marker Spheres is a 0.7 list (0.6.1.5's fighter has none): without it the line leaves the spheres out.
+    const bool hasSpheres = FindProperty(ClassOf(fighter), "Damage Marker Spheres") != nullptr;
+    const auto* spheres = hasSpheres ? static_cast<TArrayRaw*>(FieldPtr(fighter, "Damage Marker Spheres")) : nullptr;
     const auto* worn = static_cast<TArrayRaw*>(FieldPtr(fighter, "Worn Armor"));
-    if (!spheres || spheres->num <= 0 || !spheres->data) return false;   // not set up yet
-    if (!worn || worn->num <= 0 || !worn->data) return false;            // no armour on: wait for one that has
+    if (hasSpheres && (!spheres || spheres->num <= 0 || !spheres->data)) return false;   // not set up yet
+    if (!worn || worn->num <= 0 || !worn->data) return false;                           // no armour on: wait for one that has
+    if (!hasSpheres)
+        HSP_LOG("physics: %s has no Damage Marker Spheres list in this build; body collision %d, overlap events %d",
+                ObjectName(fighter).c_str(), CallByte(body, "GetCollisionEnabled"), int(CallBool(body, "GetGenerateOverlapEvents")));
     int collision[4] = {}, overlaps = 0, simulating = 0, other = 0;
     int type = -1;
     bool mixedTypes = false;
-    for (int i = 0; i < spheres->num; ++i) {
+    for (int i = 0; spheres && i < spheres->num; ++i) {
         UObject* c = spheres->data[i];
         if (!Alive(c)) continue;
         const int ce = CallByte(c, "GetCollisionEnabled");
@@ -233,7 +238,8 @@ bool PhysicsFixes::LogFighter(UObject* fighter, UObject* body) {
         const int t = CallByte(c, "GetCollisionObjectType");
         if (type < 0) type = t; else if (t != type) mixedTypes = true;
     }
-    HSP_LOG("physics: %s marker spheres %d (collision none %d, query %d, physics %d, both %d, other %d; object type %d%s; overlap events %d; "
+    if (spheres)
+        HSP_LOG("physics: %s marker spheres %d (collision none %d, query %d, physics %d, both %d, other %d; object type %d%s; overlap events %d; "
             "simulating %d); body collision %d, overlap events %d",
             ObjectName(fighter).c_str(), spheres->num, collision[0], collision[1], collision[2], collision[3], other, type,
             mixedTypes ? " and others" : "", overlaps, simulating, CallByte(body, "GetCollisionEnabled"), int(CallBool(body, "GetGenerateOverlapEvents")));

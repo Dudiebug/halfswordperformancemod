@@ -24,12 +24,14 @@ struct ScriptVm {
     uintptr_t frameStep;           // FFrame::Step(UObject* Context, RESULT_DECL): evaluates the next bytecode expression
 };
 struct BuildInfo { uint64_t key; const char* label; uintptr_t gobjects, appendString; uint32_t processEventIndex; ScriptVm vm; };
-// key = PE TimeDateStamp << 32 | SizeOfImage. Unknown key => mod disables itself.
-// The current Steam build only (HSMMod tools/check_game_binary.py checks it). 26568321 kept every RVA of 24185754, which the
-// mod no longer starts on: its content changed too much for one mod build to serve both. 26615445, 26641406, 26737211 and
-// 26820056 changed only the content pak: their exe is byte for byte 26568321's, so the key is the same and the Steam
-// build id tells them apart (session/hsm_game_build.h).
+// key = PE TimeDateStamp << 32 | SizeOfImage. An unknown key goes to FindAddresses (the newest entry, the last one, is
+// checked byte for byte there). Both game versions Steam serves: 0.6.1.5 (build 24185754, Steam's default branch again
+// since Dec 14 2026) and the 0.7.0.x open beta. 26568321 kept every RVA of 24185754; 26615445, 26641406, 26737211 and
+// 26820056 changed only the content pak, so their exe is byte for byte 26568321's and has the same key. What differs
+// between the two versions is Blueprint content, and each fix checks the names it needs when it starts.
 constexpr BuildInfo kBuilds[] = {
+    {0x8EFA122909712000ull, "exe of Steam build 24185754 (CL-2705)", 0x08BFD240, 0x012C1CB0, 0x4D,
+     {0x014A4850, 0x014A4950, 0x6C, 0x036AF990, 0x014A4EF0}},
     {0xA54B1DAD09712000ull, "exe of Steam build 26568321 (CL-2980)", 0x08BFD240, 0x012C1CB0, 0x4D,
      {0x014A4850, 0x014A4950, 0x6C, 0x036AF990, 0x014A4EF0}},
 };

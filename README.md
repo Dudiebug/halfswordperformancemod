@@ -3,6 +3,8 @@
 Raises frame rates in Half Sword when many armoured fighters are on screen. Nothing about gameplay, physics or
 combat changes. Every performance fix is on by default; the F9 menu turns each one off.
 
+Works on Half Sword 0.6.1.5 (Steam's default branch) and on the 0.7 open beta, with the same `winhttp.dll`.
+
 ## What it does
 
 - **Armour follows the body directly.** In the stock game, each worn armour piece runs its own animation to copy
@@ -22,9 +24,12 @@ combat changes. Every performance fix is on by default; the F9 menu turns each o
 - **Armour out of ray tracing.** Armour is left out of ray traced reflections and lighting. This saves GPU time;
   armour then shows in no reflection. `armor_ray_tracing=1` puts it back.
 - **No shadows from distant armour.** Armour on fighters farther than 15 m casts no shadow.
-- **Skips the game mode's empty per-frame Blueprint.**
+- **Skips the game mode's empty per-frame Blueprint.** Only where it is empty, as on the 0.7 beta; where the game
+  gives it work, it runs as shipped.
 - **Cheaper blood, same look.** The blood snapshot each fighter keeps for saves is copied 4 times a second instead of
   every frame, and footsteps stop at the first floor vertex within 5 cm instead of searching the whole floor mesh.
+  0.6.1.5 keeps no such snapshot (`HSPerf.log` says "passport copy delay not found"), so only the footstep part
+  applies there.
 - **Physics on more CPU threads, same result.** Physics solves each group of touching bodies on its own. The stock
   game only adds another thread for every 50 bodies, about two fighters' worth; the mod lowers that to 8 and gives
   each thread two groups, so a crowded fight is shared out among more threads. Each group is solved the same way on
@@ -130,10 +135,10 @@ A file from an older version is updated on the first start: the settings whose d
 | `island_min_per_worker` | 8 | Bodies or joints one thread takes before another joins in (the game uses 50) |
 | `thread_scheduling` | 1 | Animation and physics blending on worker threads, task priorities (same result) |
 | `skin_cache` | 1 | GPU skin cache raised to 512 MB with 8 GB of video memory (256 MB with 6 GB); never lowered |
-| `invisible_meshes` | 1 | Fighter meshes with only the invisible material cast no shadow and leave the ray tracing scene (the current game build already does this itself) |
+| `invisible_meshes` | 1 | Fighter meshes with only the invisible material cast no shadow and leave the ray tracing scene (the 0.7 beta already does this itself) |
 | `corpse_anim` | 1 | A still corpse's animation driver pauses with it (needs `corpse_sleep`) |
 | `unchanged_joints` | 1 | Hand and weapon joint settings set to the values they already have are skipped |
-| `decal_fade` | 1 | Wound decals on a fighter fade once about a pixel across (the current game build puts them on the level instead, so none are changed) |
+| `decal_fade` | 1 | Wound decals on a fighter fade once about a pixel across (the 0.7 beta puts them on the level instead, so none are changed there) |
 | `frame_end_fix` | 1 | Fixes the crash at `exe+0x11533B1` (often on a hard hit); not in the menu, Ctrl + F9 turns it off with the other fixes |
 | `frame_end_drain` | 1 | `frame_end_fix` replaces the whole end-of-frame walk (also fixes `+0x373890A` / `+0x373891C`); 0: only its end check, as in 0.7.2 |
 | `corpse_still_speed` | 5 | How slow (cm/s) a corpse must be to count as lying still; a still corpse's bodies are also put to sleep |
@@ -145,7 +150,7 @@ A file from an older version is updated on the first start: the settings whose d
 | `indoor_clouds` | 1 | 0: no volumetric clouds on the cellar, lord's hall and tavern maps (the sky is hardly seen there) |
 | `marker_spheres` | 1 | The ~226 damage marker spheres on each fighter use the body's bounds instead of working out their own (same result) |
 | `fixed_physics_step` | 0 | Test: physics in fixed 5 ms steps from the next level load (may feel different) |
-| `skip_empty_gamemode_tick` | 1 | Skips the game mode's empty per-frame Blueprint (about a microsecond a frame) |
+| `skip_empty_gamemode_tick` | 1 | Skips the game mode's per-frame Blueprint when it is empty in the running game version (about a microsecond a frame) |
 | `menu_key` | F9 | The settings menu key; with Ctrl the compare switch, with Ctrl + Shift the profiler (`none` for no key) |
 | `overlay_key` | F10 | The counters key (`none` for no key) |
 | `log_seconds` | 10 | A performance line in `HSPerf.log` every N seconds (0 = never) |

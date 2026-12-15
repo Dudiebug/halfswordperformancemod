@@ -2,6 +2,7 @@
 #include "core/perf_core.h"
 #include "core/frame_end_patch.h"
 #include "core/frame_end_drain.h"
+#include "core/script_shape.h"
 #include <vector>
 #include "util/hsm_sigscan.h"
 #include <cmath>
@@ -363,6 +364,30 @@ static void TestFrameEndDrain() {
     }
 }
 
+// BP_HalfSwordGameMode_C::ReceiveTick in the 0.7 builds: DeltaSeconds into the persistent frame, then return.
+static void TestBodyOnlyStoresParams() {
+    using hsp::core::BodyOnlyStoresParams;
+    const uint8_t store[] = {0x64, 1, 2, 3, 4, 5, 6, 7, 8, 0x00, 9, 9, 9, 9, 9, 9, 9, 9, 0x04, 0x0B, 0x53};
+    CHECK(BodyOnlyStoresParams(store, sizeof store));
+    const uint8_t traced[] = {0x5E, 0x64, 1, 2, 3, 4, 5, 6, 7, 8, 0x00, 9, 9, 9, 9, 9, 9, 9, 9, 0x5A, 0x04, 0x0B, 0x53};
+    CHECK(BodyOnlyStoresParams(traced, sizeof traced));
+    const uint8_t empty[] = {0x04, 0x0B, 0x53};
+    CHECK(BodyOnlyStoresParams(empty, sizeof empty));
+    // The store, then an ubergraph call (EX_LocalFinalFunction): the body does work.
+    const uint8_t calls[] = {0x64, 1, 2, 3, 4, 5, 6, 7, 8, 0x00, 9, 9, 9, 9, 9, 9, 9, 9, 0x46, 1, 2, 3, 4, 5, 6, 7, 8,
+                             0x1D, 5, 0, 0, 0, 0x16, 0x04, 0x0B, 0x53};
+    CHECK(!BodyOnlyStoresParams(calls, sizeof calls));
+    const uint8_t let[] = {0x0F, 1, 2, 3, 4, 5, 6, 7, 8, 0x01, 1, 2, 3, 4, 5, 6, 7, 8, 0x00, 9, 9, 9, 9, 9, 9, 9, 9, 0x04, 0x0B, 0x53};
+    CHECK(!BodyOnlyStoresParams(let, sizeof let));   // EX_Let into the actor
+    const uint8_t cut[] = {0x64, 1, 2, 3, 0x53};
+    CHECK(!BodyOnlyStoresParams(cut, sizeof cut));
+    const uint8_t noReturn[] = {0x64, 1, 2, 3, 4, 5, 6, 7, 8, 0x00, 9, 9, 9, 9, 9, 9, 9, 9, 0x53};
+    CHECK(!BodyOnlyStoresParams(noReturn, sizeof noReturn));
+    const uint8_t afterReturn[] = {0x04, 0x0B, 0x5E, 0x53};
+    CHECK(!BodyOnlyStoresParams(afterReturn, sizeof afterReturn));
+    CHECK(!BodyOnlyStoresParams(nullptr, 0));
+}
+
 int main() {
     TestDefaults();
     TestSettingsVersion();
@@ -376,6 +401,7 @@ int main() {
     TestFrameEndPatch();
     TestFrameEndV2Bytes();
     TestFrameEndDrain();
+    TestBodyOnlyStoresParams();
     std::printf(g_fail ? "%d FAILED\n" : "all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

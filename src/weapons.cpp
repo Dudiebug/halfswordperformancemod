@@ -7,6 +7,7 @@ using namespace ue;
 
 namespace {
 struct TArrayRaw { UObject** data; int32_t num, max; };
+bool g_parentList = true;   // the weapon class has Parent Actors (0.7); false: Parent Actor (0.6.1.5)
 
 bool Alive(UObject* o) { return o && !IsGarbage(o); }
 
@@ -34,7 +35,9 @@ bool WeaponFixes::Prepare() {
     if (UClass* prim = FindClass("PrimitiveComponent")) awake_ = PreparedCall(prim, "IsAnyRigidBodyAwake", {"ReturnValue"});
     baseTick_ = FindFunction(weapon_, "ReceiveTick");
     if (baseTick_ && OuterOf(reinterpret_cast<UObject*>(baseTick_)) != reinterpret_cast<UObject*>(weapon_)) baseTick_ = nullptr;
-    const char* props[] = {"Parent Actors", "Last Parent", "Weapons With Disabled Collision", "Due Weapon Skill", "Just Parried Rate",
+    // 0.7 (from Steam build 26641406) holds the fighters in Parent Actors, a list; 0.6.1.5 has one Parent Actor.
+    g_parentList = FindProperty(weapon_, "Parent Actors") != nullptr;
+    const char* props[] = {g_parentList ? "Parent Actors" : "Parent Actor", "Last Parent", "Weapons With Disabled Collision", "Due Weapon Skill", "Just Parried Rate",
                            "Just Parried", "Sliding", "BaseMesh", "Sound Slide", "Weapon Velocity_Old"};
     bool propsOk = true;
     for (const char* p : props)
@@ -51,8 +54,13 @@ bool WeaponFixes::Prepare() {
     return !unusable_;
 }
 
-// Held by any fighter (the tick only rests when Parent Actors is empty). Unreadable counts as held.
+// Held by any fighter (the tick only rests when Parent Actors is empty, or on 0.6.1.5 when Parent Actor is unset).
+// Unreadable counts as held.
 static bool Held(UObject* w) {
+    if (!g_parentList) {
+        UObject** parent = Field<UObject*>(w, "Parent Actor");
+        return !parent || Alive(*parent);
+    }
     const auto* parents = static_cast<TArrayRaw*>(FieldPtr(w, "Parent Actors"));
     return !parents || parents->num != 0;
 }

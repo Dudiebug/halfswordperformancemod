@@ -13,6 +13,7 @@
 #include "constraints.h"
 #include "corpses.h"
 #include "core/perf_core.h"
+#include "core/script_shape.h"
 #include "log.h"
 #include "menu.h"
 #include "patches.h"
@@ -56,10 +57,11 @@ ThreadTimes g_threads;
 std::mutex g_threadsMu;
 std::atomic<double> g_threadsAsk{0};   // > 0: a sample is wanted, with this average frame time
 std::string g_threadsLine;             // the last sample's line (under g_threadsMu)
-// The original Func is ProcessInternal running the game mode's ReceiveTick body, which is empty in this build
-// (it only stores DeltaSeconds): with skip_empty_gamemode_tick it is not run. Never set when another mod's Func is there.
+// The original Func is ProcessInternal running the game mode's ReceiveTick body, which in the 0.7 builds only stores
+// DeltaSeconds: with skip_empty_gamemode_tick it is not run. Never set when another mod's Func is there, or when the
+// body's bytecode does more than store its parameters (checked on each build: 0.6.1.5's may differ).
 std::atomic<bool> g_skipOrig{false};
-std::atomic<bool> g_origIsVm{false};   // the Func found on ReceiveTick was the script VM (so its body may be skipped)
+std::atomic<bool> g_origIsVm{false};   // the Func found on ReceiveTick was the script VM and its body only stores (so it may be skipped)
 Menu g_menu;
 Bench g_bench;
 
@@ -307,8 +309,14 @@ void TryInstall() {
     if (prev && reinterpret_cast<void*>(prev) != cur)
         HSP_LOG("tick: ReceiveTick's Func changed (%p, was %p): another mod swapped it; chaining to the new one", cur, reinterpret_cast<void*>(prev));
     const bool vm = IsScriptFunction(fn);
-    g_origIsVm.store(vm, std::memory_order_relaxed);
-    g_skipOrig.store(vm && g_settings.skipEmptyGameModeTick, std::memory_order_relaxed);
+    int32_t scriptSize = 0;
+    const uint8_t* script = vm ? ScriptBytes(fn, &scriptSize) : nullptr;
+    const bool empty = vm && !EventGraphFunction(fn) && core::BodyOnlyStoresParams(script, scriptSize);
+    if (vm && !empty)
+        HSP_LOG("tick: %s.ReceiveTick's Blueprint body does more than store DeltaSeconds in this build (%d bytes); it always runs",
+                kGameModeClass, int(scriptSize));
+    g_origIsVm.store(empty, std::memory_order_relaxed);
+    g_skipOrig.store(empty && g_settings.skipEmptyGameModeTick, std::memory_order_relaxed);
     g_orig.store(reinterpret_cast<NativeFn>(cur), std::memory_order_release);
     SetFunctionNative(fn, reinterpret_cast<void*>(&TickThunk));
     g_hookedIndex.store(ObjectIndex(reinterpret_cast<UObject*>(fn)), std::memory_order_relaxed);
