@@ -29,6 +29,8 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace hsp {
@@ -51,16 +53,18 @@ std::unique_ptr<RenderFixes> g_render;
 std::unique_ptr<ConstraintFixes> g_joints;
 FrameEndFix g_frameEnd;
 ConstraintCounts g_jointsLogged;   // the counts at the last perf line
-// Thread CPU times are sampled on the mod's own thread (CreateToolhelp32Snapshot lists every thread on the system, a
-// few ms at times): the game thread asks with the window's frame time, and the line lands in the next perf line.
+ArmorCounts g_armorLogged;
+RenderCounts g_renderLogged;
+FrameEndCounts g_frameEndLogged;
+// Snapshotting all system threads can take milliseconds. Only the worker samples and logs CPU times.
 ThreadTimes g_threads;
 std::mutex g_threadsMu;
-std::atomic<double> g_threadsAsk{0};   // > 0: a sample is wanted, with this average frame time
-std::string g_threadsLine;             // the last sample's line (under g_threadsMu)
+core::CpuRequest g_threadsAsk;
 // The original Func is ProcessInternal running the game mode's ReceiveTick body, which in the 0.7 builds only stores
 // DeltaSeconds: with skip_empty_gamemode_tick it is not run. Never set when another mod's Func is there, or when the
 // body's bytecode does more than store its parameters (checked on each build: 0.6.1.5's may differ).
-std::atomic<bool> g_skipOrig{false};
+std::atomic<bool> g_skipEnabled{false};   // published by the game thread, independent of the worker's shape check
+std::atomic<bool> g_fixesActive{true};
 std::atomic<bool> g_origIsVm{false};   // the Func found on ReceiveTick was the script VM and its body only stores (so it may be skipped)
 Menu g_menu;
 Bench g_bench;
@@ -91,6 +95,9 @@ struct TickState {
     double lastFrame = 0, lastPass = 0, lastLog = 0;
     core::FrameStats frames;
     bool keyDown = false, ctrlKeyDown = false, overlay = false;
+    bool toggleBench = false, passDue = true, lastProtected = false;
+    uint64_t window = 0;
+    UObject* gameMode = nullptr;   // identity only, never dereferenced
     double avgMs = 0;   // frame time, smoothed (the menu's stats line)
     int hitchLogs = 0;  // "hitch:" lines written (capped)
     double modMs = 0;   // this mod's own work on the last game-mode tick (inside the next frame gap)
@@ -121,10 +128,12 @@ struct FighterList {
         }
         if (!allActors.valid()) return;
         allActors.put<UObject*>(0, gameMode).put<UClass*>(1, willie);
+        auto outputs = allActors.ScopedOutputs();
         if (!allActors.invoke(statics)) return;
         struct TArrayRaw { UObject** data; int32_t num, max; };
         const TArrayRaw found = allActors.take<TArrayRaw>(2);
-        for (int32_t i = 0; found.data && i < found.num && i < 4096; ++i)
+        if (found.num < 0 || found.num > found.max || found.num > 4096 || (found.num && !found.data)) return;
+        for (int32_t i = 0; i < found.num; ++i)
             if (UObject* w = found.data[i]; w && !IsGarbage(w)) now.push_back(w);
     }
 };
@@ -136,17 +145,47 @@ std::string ToggleProfile(UObject* gameMode) {
     return line;
 }
 
-void ToggleFixes() {
+void RequestCpu(double average) {
+    std::lock_guard<std::mutex> lock(g_threadsMu);
+    g_threadsAsk = {++g_tick.window, g_tick.lastFrame, average, GetCurrentThreadId(), g_armor->Active()};
+}
+
+void MarkCounters() {
+    g_jointsLogged = g_joints->Counts();
+    g_armorLogged = g_armor->Counts();
+    g_renderLogged = g_render->Counts();
+    g_frameEndLogged = g_frameEnd.Counts();
+}
+
+void ResetWindow() {
+    g_tick.frames.Reset();
+    g_tick.lastLog = g_tick.lastFrame;
+    MarkCounters();
+    if (g_settings.logSeconds > 0) RequestCpu(0);
+    g_tick.passDue = true;
+}
+
+bool RefreshBenchPolicy() {
+    const std::string_view mode = g_frameEnd.Mode();
+    const bool active = g_armor->Active();
+    const bool protectedFrame = active && g_settings.frameEndFix && (mode == "v2" || mode == "v1");
+    g_bench.SetPolicy(active, protectedFrame, g_settings.parallelBlendPhysics);
+    return protectedFrame;
+}
+
+void ToggleFixes(UObject* gameMode) {
     g_armor->SetActive(!g_armor->Active());
+    g_fixesActive.store(g_armor->Active(), std::memory_order_relaxed);
+    RefreshBenchPolicy();
+    g_bench.Cancel(gameMode, &Console);
     g_weapons->SetActive(g_armor->Active());
     g_corpses->SetActive(g_armor->Active());
     g_blood->SetActive(g_armor->Active());
     g_physics->SetActive(g_armor->Active());
     g_render->SetActive(g_armor->Active());
     g_joints->SetActive(g_armor->Active());
-    HSP_LOG("key: armour, weapon, corpse, blood, physics, render, joint and frame end fixes %s", g_armor->Active() ? "ON" : "OFF (as the game ships)");
-    g_tick.frames.Reset();   // the next perf line covers one setting only
-    g_tick.lastLog = g_tick.lastFrame;
+    HSP_LOG("key: fixes %s (including game mode tick shortcut)", g_armor->Active() ? "ON" : "OFF");
+    ResetWindow();
 }
 
 void ToggleOverlay(UObject* gameMode) {
@@ -164,9 +203,9 @@ void Keys(UObject* gameMode) {
     g_tick.keyDown = overlay;
     const bool ctrl = focus && g_settings.menuKey && (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(g_settings.menuKey) & 0x8000);
     if (ctrl && !g_tick.ctrlKeyDown) {
-        if (GetAsyncKeyState(VK_MENU) & 0x8000) HSP_LOG("%s", g_bench.Toggle(gameMode, &Console).c_str());
+        if (GetAsyncKeyState(VK_MENU) & 0x8000) g_tick.toggleBench = true;
         else if (GetAsyncKeyState(VK_SHIFT) & 0x8000) ToggleProfile(gameMode);
-        else ToggleFixes();
+        else ToggleFixes(gameMode);
     }
     g_tick.ctrlKeyDown = ctrl;
 }
@@ -190,12 +229,15 @@ void MenuTick(UObject* gameMode) {
     }
     switch (g_menu.Tick(gameMode, g_settings, info)) {
     case MenuAction::SettingsChanged:
-        g_skipOrig.store(g_origIsVm.load() && g_settings.skipEmptyGameModeTick, std::memory_order_relaxed);
+        RefreshBenchPolicy();
+        g_bench.Cancel(gameMode, &Console);
+        g_skipEnabled.store(g_settings.skipEmptyGameModeTick, std::memory_order_relaxed);
+        ResetWindow();
         break;
     case MenuAction::ToggleOverlay: ToggleOverlay(gameMode); break;
     case MenuAction::ToggleFixes:
-        ToggleFixes();
-        g_menu.Status(g_armor->Active() ? "Fixes on." : "Fixes off: the game runs as it ships.");
+        ToggleFixes(gameMode);
+        g_menu.Status(g_armor->Active() ? "Fixes on." : "Fixes off. Restoring changed settings.");
         break;
     case MenuAction::ToggleProfile: g_menu.Status(ToggleProfile(gameMode)); break;
     case MenuAction::None: break;
@@ -204,9 +246,8 @@ void MenuTick(UObject* gameMode) {
 
 void OnGameTick(UObject* gameMode) {
     const double now = NowMs();
-    if (g_tick.lastFrame == 0) g_threads.SetGameThread(GetCurrentThreadId());
     const double gap = g_tick.lastFrame > 0 ? now - g_tick.lastFrame : 0;
-    if (g_tick.lastFrame > 0) g_tick.frames.Add(gap);
+    if (g_settings.logSeconds > 0 && g_tick.lastFrame > 0) g_tick.frames.Add(gap);
     // A long frame, with its time, so the log can be read against what else happened then (the perf line only has the
     // window's max). Level loads stop the game mode's tick and show up here too.
     if (gap >= kHitchMs && g_tick.hitchLogs < kMaxHitchLogs) {
@@ -218,29 +259,44 @@ void OnGameTick(UObject* gameMode) {
     }
     if (gap > 0 && gap < 1000) g_tick.avgMs = g_tick.avgMs > 0 ? g_tick.avgMs * 0.95 + gap * 0.05 : gap;
     g_tick.lastFrame = now;
+    if (gameMode != g_tick.gameMode) {
+        g_bench.Cancel(gameMode, &Console);
+        g_tick.gameMode = gameMode;
+        ResetWindow();
+    }
     if (const std::string msg = prof::Frame(gameMode, gap); !msg.empty()) HSP_LOG("%s", msg.c_str());
     Keys(gameMode);
     MenuTick(gameMode);
     g_frameEnd.Frame(g_settings.frameEndFix && g_armor->Active(), g_settings.frameEndDrain);
-    if (gap > 0) g_bench.Frame(gameMode, &Console, now, gap, g_armor->Counts().fighters);
+    const bool protectedFrame = RefreshBenchPolicy();
+    if (protectedFrame != g_tick.lastProtected) {
+        g_bench.Cancel(gameMode, &Console);
+        g_tick.lastProtected = protectedFrame;
+        g_tick.passDue = true;
+    }
     {
         prof::Scope s("weapon and corpse wake check");
         g_weapons->Frame();
         g_corpses->Frame();
         g_armor->Frame();
     }
-    if (now - g_tick.lastPass >= kPassMs) {
+    if (g_tick.passDue || now - g_tick.lastPass >= kPassMs) {
+        g_tick.passDue = false;
         g_tick.lastPass = now;
         prof::Scope s("armour and weapon pass");
         g_fighters.Update(gameMode);
-        const std::string mode = g_frameEnd.Mode();
         g_armor->Pass(gameMode, g_fighters.now);
         g_weapons->Pass(gameMode);
         g_corpses->Pass(g_fighters.now);
         g_blood->Pass();
-        g_physics->Pass(gameMode, &Console, g_fighters.now, mode == "v2" || mode == "v1");
+        g_physics->Pass(gameMode, &Console, g_fighters.now, protectedFrame, g_bench.Running());
         g_render->Pass(gameMode, &Console, g_fighters.now);
         g_joints->Pass();
+    }
+    if (std::exchange(g_tick.toggleBench, false)) {
+        HSP_LOG("%s", g_bench.Toggle(gameMode, &Console).c_str());
+    } else if (g_bench.Running() && gap > 0) {
+        g_bench.Frame(gameMode, &Console, now, gap, g_armor->Counts().fighters);
     }
     if (g_settings.logSeconds > 0 && now - g_tick.lastLog >= g_settings.logSeconds * 1000.0) {
         if (g_tick.frames.Count() > 0) {
@@ -249,27 +305,38 @@ void OnGameTick(UObject* gameMode) {
             const CorpseCounts cc = g_corpses->Counts();
             const RenderCounts rc = g_render->Counts();
             const ConstraintCounts jc = g_joints->Counts();
-            std::string cpu;
-            {
-                std::lock_guard<std::mutex> lock(g_threadsMu);
-                cpu.swap(g_threadsLine);
-            }
             const FrameEndCounts fe = g_frameEnd.Counts();
-            g_threadsAsk.store(g_tick.frames.Average(), std::memory_order_relaxed);
-            HSP_LOG("perf: frames %zu avg %.1f ms p99 %.1f max %.1f | fighters %d (dead %d, tick off %d, anim off %d; bounds %d, skeleton follows %d, update every frame %d), "
+            const double average = g_tick.frames.Average();
+            const auto times = g_tick.frames.Percentiles();
+            RequestCpu(average);
+            HSP_LOG("perf: frames %zu avg %.1f ms p99 %.1f max %.1f median %.1f p95 %.1f | fighters %d (dead %d, tick off %d, anim off %d; bounds %d, skeleton follows %d, update every frame %d), "
                     "armour pieces %d (leader pose %d, shadow off %d, ray tracing off %d), weapons %d (tick off %d), cheaper blood (snapshot %d, footsteps %d), "
                     "physics (islands %d per worker, scheduling %s, marker spheres %d), skin cache %d MB, invisible meshes %d, wound decals fading %d, "
                     "joint calls %llu (skipped %llu), frame end %s (walks %llu, extra passes %llu, not objects %llu, capped %llu), "
-                    "armour left alone %lld (changing) %lld (painted), let go same frame %lld, fixes %s%s",
-                    g_tick.frames.Count(), g_tick.frames.Average(), g_tick.frames.P99(), g_tick.frames.Max(), c.fighters, cc.dead, cc.tickOff,
+                    "armour left alone %lld (changing) %lld (painted), let go same frame %lld, fixes %s, window %llu",
+                    g_tick.frames.Count(), average, times.p99, g_tick.frames.Max(), times.median, times.p95, c.fighters, cc.dead, cc.tickOff,
                     cc.animOff, c.bodyBounds, c.headLeader, c.uroOff, c.pieces, c.leader, c.shadowOff, c.rtOff, wc.weapons, wc.tickOff,
                     int(g_blood->Counts().snapshot), int(g_blood->Counts().footsteps),
                     g_physics->Counts().islandMin, g_physics->Counts().scheduling ? "on" : "off", g_physics->Counts().spheres, rc.skinCacheMb, rc.invisible, rc.decals,
                     (unsigned long long)(jc.calls - g_jointsLogged.calls), (unsigned long long)(jc.skipped - g_jointsLogged.skipped),
-                    g_frameEnd.Mode(), (unsigned long long)fe.frames, (unsigned long long)fe.extraPasses, (unsigned long long)fe.notObjects,
-                    (unsigned long long)fe.capped, (long long)c.busySkips, (long long)c.paintSkips, (long long)c.fastLetGo,
-                    g_armor->Active() ? "on" : "OFF", cpu.c_str());
-            g_jointsLogged = jc;
+                    g_frameEnd.Mode(), (unsigned long long)(fe.frames - g_frameEndLogged.frames),
+                    (unsigned long long)(fe.extraPasses - g_frameEndLogged.extraPasses),
+                    (unsigned long long)(fe.notObjects - g_frameEndLogged.notObjects), (unsigned long long)(fe.capped - g_frameEndLogged.capped),
+                    (long long)(c.busySkips - g_armorLogged.busySkips), (long long)(c.paintSkips - g_armorLogged.paintSkips),
+                    (long long)(c.fastLetGo - g_armorLogged.fastLetGo),
+                    g_armor->Active() ? "on" : "OFF", (unsigned long long)g_tick.window);
+            HSP_LOG("work: window %llu | armour scans %lld (skipped %lld), unknown busy %lld paint %lld, restore retries %lld | "
+                    "decal enumerations %llu (passes skipped %llu), material reads %llu names %llu cache hits %llu swaps %llu",
+                    (unsigned long long)g_tick.window, (long long)(c.uroScans - g_armorLogged.uroScans),
+                    (long long)(c.uroScanSkips - g_armorLogged.uroScanSkips), (long long)(c.busyUnknown - g_armorLogged.busyUnknown),
+                    (long long)(c.paintUnknown - g_armorLogged.paintUnknown), (long long)(c.restoreRetries - g_armorLogged.restoreRetries),
+                    (unsigned long long)(rc.decalEnumerations - g_renderLogged.decalEnumerations),
+                    (unsigned long long)(rc.decalBackoffSkips - g_renderLogged.decalBackoffSkips),
+                    (unsigned long long)(rc.materialCalls - g_renderLogged.materialCalls),
+                    (unsigned long long)(rc.materialNameCalls - g_renderLogged.materialNameCalls),
+                    (unsigned long long)(rc.materialCacheHits - g_renderLogged.materialCacheHits),
+                    (unsigned long long)(rc.materialSwaps - g_renderLogged.materialSwaps));
+            MarkCounters();
         }
         g_tick.frames.Reset();
         g_tick.lastLog = now;
@@ -279,7 +346,8 @@ void OnGameTick(UObject* gameMode) {
 
 // Func of the game mode's ReceiveTick. Signature of every native thunk: (Context, FFrame& Stack, RESULT_DECL).
 void TickThunk(UObject* context, void* stack, void* result) {
-    if (!g_skipOrig.load(std::memory_order_relaxed))
+    if (!core::SkipTick(g_origIsVm.load(std::memory_order_relaxed), g_fixesActive.load(std::memory_order_relaxed),
+                        g_skipEnabled.load(std::memory_order_relaxed)))
         if (NativeFn orig = g_orig.load(std::memory_order_acquire)) orig(context, stack, result);
     g_lastTickMs.store(GetTickCount64(), std::memory_order_relaxed);
     OnGameTick(context);
@@ -288,6 +356,24 @@ void TickThunk(UObject* context, void* stack, void* result) {
 // The ReceiveTick this mod swapped, and its object array slot.
 std::atomic<UFunction*> g_hookedFn{nullptr};
 std::atomic<int32_t> g_hookedIndex{-1};
+
+// Consult reflection once per installation, without following property pointers embedded in bytecode.
+core::TickCopy TickLayout(UClass* cls, UFunction* fn) {
+    UFunction* graph = FindFunctionNow(cls, "ExecuteUbergraph_BP_HalfSwordGameMode");
+    if (!graph || OuterOf(reinterpret_cast<UObject*>(graph)) != reinterpret_cast<UObject*>(cls)) return {};
+    const auto params = Params(fn);
+    if (params.size() != 1 || PropertyName(params[0]) != "DeltaSeconds") return {};
+    FProperty* slot = FindPropertyNow(graph, "K2Node_Event_DeltaSeconds");
+    const auto scalar = [](const FProperty* p) {
+        return p && PropertyType(p) == "FloatProperty" && PropertySize(p) == 4 && PropertyArrayDim(p) == 1;
+    };
+    constexpr uint64_t outOrReturn = 0x100 | 0x400, param = 0x80;
+    if (!scalar(slot) || !scalar(params[0]) || (PropertyFlags(slot) & (param | outOrReturn)) ||
+        (PropertyFlags(params[0]) & outOrReturn)) return {};
+    int32_t n = 0;
+    const auto* b = ScriptBytes(graph, &n);
+    return {reinterpret_cast<uintptr_t>(slot), reinterpret_cast<uintptr_t>(params[0]), b, n};
+}
 
 // Worker thread, only while no tick has arrived for 2 s (startup, a level change that loaded the class again).
 void TryInstall() {
@@ -311,18 +397,17 @@ void TryInstall() {
     const bool vm = IsScriptFunction(fn);
     int32_t scriptSize = 0;
     const uint8_t* script = vm ? ScriptBytes(fn, &scriptSize) : nullptr;
-    const bool empty = vm && !EventGraphFunction(fn) && core::BodyOnlyStoresParams(script, scriptSize);
+    const bool empty = vm && !EventGraphFunction(fn) && core::BodyOnlyStoresParams(script, scriptSize, TickLayout(cls, fn));
     if (vm && !empty)
-        HSP_LOG("tick: %s.ReceiveTick's Blueprint body does more than store DeltaSeconds in this build (%d bytes); it always runs",
+        HSP_LOG("tick: %s.ReceiveTick could not be verified as empty (%d bytes), running its Blueprint",
                 kGameModeClass, int(scriptSize));
     g_origIsVm.store(empty, std::memory_order_relaxed);
-    g_skipOrig.store(empty && g_settings.skipEmptyGameModeTick, std::memory_order_relaxed);
     g_orig.store(reinterpret_cast<NativeFn>(cur), std::memory_order_release);
     SetFunctionNative(fn, reinterpret_cast<void*>(&TickThunk));
     g_hookedIndex.store(ObjectIndex(reinterpret_cast<UObject*>(fn)), std::memory_order_relaxed);
     g_hookedFn.store(fn, std::memory_order_release);
     HSP_LOG("tick: on %s.ReceiveTick (Func was %s)%s", kGameModeClass, vm ? "the script VM" : "another mod's",
-            g_skipOrig.load() ? "; its empty Blueprint body is skipped" : "");
+            core::SkipTick(empty, g_fixesActive.load(), g_skipEnabled.load()) ? ", skipping its empty Blueprint body" : "");
     // If this is set, ProcessEvent may call the ubergraph directly and the swap above never runs: no perf lines follow.
     UFunction* graph = EventGraphFunction(fn);
     HSP_LOG("tick: ReceiveTick EventGraphFunction %s (offset %d)", graph ? ObjectName(reinterpret_cast<UObject*>(graph)).c_str() : "none",
@@ -334,6 +419,7 @@ DWORD WINAPI ModMain(void*) {
     LogInit();
     HSP_LOG("Half Sword Performance Mod %s", HSP_VERSION);
     g_settings = LoadSettings();
+    g_skipEnabled.store(g_settings.skipEmptyGameModeTick, std::memory_order_relaxed);
     if (!g_settings.enabled) { HSP_LOG("disabled in HSPerf.ini"); return 0; }
     if (!Init(g_settings.forceUnknownBuild)) { HSP_LOG("engine: not a supported game build; the mod stays off"); return 0; }
     // Wait for the function, not just the class: a native class exists a moment before its functions are linked to it
@@ -360,10 +446,14 @@ DWORD WINAPI ModMain(void*) {
     g_frameEnd.Find();   // the .text scan here, not on the game thread's first tick
     for (int i = 0;; ++i) {
         if (i % 4 == 0 && GetTickCount64() - g_lastTickMs.load(std::memory_order_relaxed) > 2000) TryInstall();
-        if (const double ms = g_threadsAsk.exchange(0, std::memory_order_relaxed); ms > 0) {
-            std::string line = g_threads.Line(ms);
+        core::CpuRequest request;
+        {
             std::lock_guard<std::mutex> lock(g_threadsMu);
-            g_threadsLine.swap(line);
+            request = std::exchange(g_threadsAsk, core::CpuRequest{});
+        }
+        if (request.id) {
+            const std::string line = g_threads.Line(request, NowMs());
+            if (!line.empty()) HSP_LOG("%s", line.c_str());
         }
         Sleep(250);
     }

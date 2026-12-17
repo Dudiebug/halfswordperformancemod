@@ -10,6 +10,7 @@
 // The same pass handles the fighter's own meshes when their settings are on: the body's 1000x bounds (Willie_BP
 // "Set Up"), the skeleton mesh (leader pose, as for armour), and armour in hardware ray tracing.
 #pragma once
+#include "core/armor_policy.h"
 #include "core/perf_core.h"
 #include "ue/engine.h"
 #include <cstdint>
@@ -22,8 +23,10 @@ namespace hsp {
 
 struct ArmorCounts { int fighters = 0, pieces = 0, leader = 0, shadowOff = 0, rtOff = 0, bodyBounds = 0, headLeader = 0, uroOff = 0;
                      // since the start: passes a fighter was left alone (armour changing), pieces left alone while painted,
-                     // pieces let go of the body's pose within the frame they left it
-                     int64_t busySkips = 0, paintSkips = 0, fastLetGo = 0;
+                     // pieces let go of the body's pose within the frame they left it, and the lifecycle queries that were
+                     // unavailable. URO scans are deliberately sparse on stable fighters.
+                     int64_t busySkips = 0, paintSkips = 0, fastLetGo = 0, busyUnknown = 0, paintUnknown = 0, restoreRetries = 0,
+                             uroScans = 0, uroScanSkips = 0;
                      int hairOff = 0; };
 
 class ArmorFixes {
@@ -40,30 +43,42 @@ public:
     ArmorCounts Counts() const { return counts_; }
 
 private:
-    // scale: the game's BoundsScale, 0 = untouched. rtOff: this mod took the piece out of ray tracing.
-    // index/cls: the piece's object array slot and class when first seen, so a piece that is gone (freed and its memory
-    // reused) is recognised without reading it. fighter: the fighter it was worn by.
-    struct Piece { bool leader = false; bool shadowOff = false; bool rtOff = false; float scale = 0;
-                   int32_t index = -1; ue::UClass* cls = nullptr; ue::UObject* fighter = nullptr; };
+    using QueryState = core::ArmorQuery;
+    struct PaintQuery { QueryState state = QueryState::Unknown; std::vector<ue::UObject*> meshes; };
+
+    struct Piece : core::ArmorOverrides {
+        int32_t index = -1;
+        ue::UClass* cls = nullptr;
+        ue::UObject* fighter = nullptr;
+        int32_t fighterIndex = -1;
+        ue::UClass* fighterClass = nullptr;
+        ue::UObject* leaderBody = nullptr;
+    };
     // A fighter's own meshes. scale/tick: the body's BoundsScale and VisibilityBasedAnimTickOption before this mod
     // changed them (0 / -1 = untouched). follower: the SK_Skeleton made to follow the body.
     // uro: the fighter's skeletal meshes whose update rate optimisation this mod turned off (object, its array slot).
     struct Body { ue::UObject* mesh = nullptr; float scale = 0; int tick = -1; ue::UObject* follower = nullptr;
-                  std::vector<std::pair<ue::UObject*, int32_t>> uro; };
+                  std::vector<std::pair<ue::UObject*, int32_t>> uro; uint64_t wornKey = 0; uint64_t generation = 0;
+                  int64_t uroLastScan = -4; int64_t uroRetryAt = 0; bool uroScanned = false; };
+    struct VertexPaintRecord { bool original = false; int32_t index = -1; ue::UClass* cls = nullptr; };
     bool Prepare();
     bool CameraLocation(ue::UObject* gameMode, ue::FVector& out);
     void FixPiece(ue::UObject* piece, ue::UObject* body, Piece& rec, bool wantShadow);
     void LogBounds(ue::UObject* fighter, ue::UObject* body, ue::UObject* piece);   // for the in-game check of armor_bounds
     void FixBody(ue::UObject* body, Body& rec);
     void FixFollower(ue::UObject* fighter, ue::UObject* body, Body& rec);
-    void FixUro(ue::UObject* fighter, Body& rec);
+    void FixUro(ue::UObject* fighter, Body& rec, bool immediate);
     bool PieceAlive(ue::UObject* piece, const Piece& rec) const;
+    bool OwnerAlive(const Piece& rec) const;
+    bool OwnerMatches(const Piece& rec, ue::UObject* fighter) const;
     ue::UObject* Parent(ue::UObject* comp) const;
     // The game is changing this fighter's armour (dismemberment, armour swap or set-up in progress): leave it alone.
-    bool Busy(ue::UObject* fighter) const;
+    QueryState Busy(ue::UObject* fighter) const;
     // Meshes the game's vertex paint tasks are working on for this fighter right now (worker threads read their bones).
-    std::vector<ue::UObject*> Painting(ue::UObject* fighter);
-    void LetGo(ue::UObject* piece, Piece& rec);
+    PaintQuery Painting(ue::UObject* fighter);
+    bool LetGo(ue::UObject* piece, Piece& rec);
+    void VertexPaint(ue::UObject* fighter);
+    bool RestoreVertexPaint(ue::UObject* fighter, VertexPaintRecord& rec);
     struct Watched { ue::UObject* fighter; int32_t index; ue::UClass* cls; int32_t worn; };
     // helmet_hair: a fighter's hair (GroomComponent) this mod stopped while a helmet hides it.
     struct Hair { int32_t index = -1; ue::UClass* cls = nullptr; };
@@ -83,6 +98,7 @@ private:
     int32_t wornOffset_ = -1;           // Willie_BP_C "Worn Armor" (TArray)
     int32_t parentOffset_ = -1;         // SceneComponent AttachParent (read directly instead of calling GetAttachParent)
     std::vector<ue::FProperty*> busyProps_;   // the game's three "in process" bools (those this build has)
+    bool busyPropsComplete_ = false;          // a missing guard is unknown, never idle
     int32_t paintCompOffset_ = -1;      // Willie_BP_C BPC_RuntimeVertexPaintAndDetectionComponent
     ue::UClass* paintClass_ = nullptr;  // that component's class, for the prepared call below
     ue::PreparedCall paintTasks_;       // GetCurrentTasksMeshComponents (ReturnValue: TArray<UPrimitiveComponent*>)
@@ -105,7 +121,12 @@ private:
     int failures_ = 0;
     int passes_ = 0;
     bool loggedBody_ = false;
-    bool paintTouched_ = false;   // this mod turned vertex paint off on some fighter (so turning it on again undoes that)
+    std::unordered_map<ue::UObject*, VertexPaintRecord> vertexPaint_; // only fighters whose switch this mod changed
+    ue::UObject* gameMode_ = nullptr;
+    int32_t gameModeIndex_ = -1;
+    ue::UClass* gameModeClass_ = nullptr;
+    uint64_t generation_ = 1;
+    int64_t busyUnknown_ = 0, paintUnknown_ = 0, restoreRetries_ = 0, uroScans_ = 0, uroScanSkips_ = 0;
     ue::UObject* kismet_ = nullptr;
 };
 

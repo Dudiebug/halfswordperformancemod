@@ -130,9 +130,22 @@ static void TestFrameStats() {
     f.Add(20000);   // ignored (a pause, not a frame)
     CHECK(f.Count() == 100);
     CHECK(std::fabs(f.Average() - 10.9) < 1e-9);
-    CHECK(f.P99() == 100 && f.Max() == 100);
+    // With a single hitch in 100 samples, nearest-rank p99 is the last normal frame.
+    CHECK(f.P99() == 10 && f.Max() == 100);
     f.Reset();
     CHECK(f.Count() == 0);
+    for (int i = 100; i >= 1; --i) f.Add(i);
+    CHECK(f.P99() == 99);
+    f.Reset();
+    for (int i = 1; i <= 7; ++i) f.Add(i);
+    CHECK(f.P99() == 7);
+    for (int n = 1; n <= 400; ++n) {
+        f.Reset();
+        for (int i = n; i > 0; --i) f.Add(i);
+        const auto p = f.Percentiles();
+        CHECK(p.median == (n + 1) / 2.0 && p.p95 == std::ceil(n * .95) && p.p99 == std::ceil(n * .99));
+        CHECK(f.Max() == n && f.Average() == (n + 1) / 2.0);
+    }
 }
 
 static void TestShadowHysteresis() {
@@ -368,15 +381,37 @@ static void TestFrameEndDrain() {
 static void TestBodyOnlyStoresParams() {
     using hsp::core::BodyOnlyStoresParams;
     const uint8_t store[] = {0x64, 1, 2, 3, 4, 5, 6, 7, 8, 0x00, 9, 9, 9, 9, 9, 9, 9, 9, 0x04, 0x0B, 0x53};
-    CHECK(BodyOnlyStoresParams(store, sizeof store));
+    CHECK(!BodyOnlyStoresParams(store, sizeof store)); // no proof of either property
+    const uint8_t graph[] = {0x04, 0x0B, 0x53};
+    const TickCopy known{0x0807060504030201ull, 0x0909090909090909ull, graph, sizeof graph};
+    CHECK(BodyOnlyStoresParams(store, sizeof store, known));
+    for (int n = 0; n < int(sizeof store); ++n) CHECK(!BodyOnlyStoresParams(store, n, known));
+    CHECK(!BodyOnlyStoresParams(store, sizeof store, {known.slot, known.delta, nullptr, 0}));
+    CHECK(!BodyOnlyStoresParams(store, sizeof store, {known.slot, known.delta, store, sizeof store}));
+    uint8_t other[sizeof store];
+    for (size_t i = 0; i < sizeof store; ++i) {
+        std::memcpy(other, store, sizeof store);
+        other[i] ^= 1;
+        CHECK(!BodyOnlyStoresParams(other, sizeof other, known));
+    }
+    for (uint8_t op : {0x01, 0x02, 0x48, 0x1B}) {
+        std::memcpy(other, store, sizeof store);
+        other[9] = op;
+        CHECK(!BodyOnlyStoresParams(other, sizeof other));
+        CHECK(!BodyOnlyStoresParams(other, sizeof other, known));
+    }
     const uint8_t traced[] = {0x5E, 0x64, 1, 2, 3, 4, 5, 6, 7, 8, 0x00, 9, 9, 9, 9, 9, 9, 9, 9, 0x5A, 0x04, 0x0B, 0x53};
-    CHECK(BodyOnlyStoresParams(traced, sizeof traced));
+    CHECK(!BodyOnlyStoresParams(traced, sizeof traced));
+    CHECK(BodyOnlyStoresParams(traced, sizeof traced, known));
+    CHECK(SkipTick(true, true, true));
+    CHECK(!SkipTick(true, false, true) && !SkipTick(true, true, false) && !SkipTick(false, true, true));
     const uint8_t empty[] = {0x04, 0x0B, 0x53};
     CHECK(BodyOnlyStoresParams(empty, sizeof empty));
     // The store, then an ubergraph call (EX_LocalFinalFunction): the body does work.
     const uint8_t calls[] = {0x64, 1, 2, 3, 4, 5, 6, 7, 8, 0x00, 9, 9, 9, 9, 9, 9, 9, 9, 0x46, 1, 2, 3, 4, 5, 6, 7, 8,
                              0x1D, 5, 0, 0, 0, 0x16, 0x04, 0x0B, 0x53};
     CHECK(!BodyOnlyStoresParams(calls, sizeof calls));
+    CHECK(!BodyOnlyStoresParams(calls, sizeof calls, known));
     const uint8_t let[] = {0x0F, 1, 2, 3, 4, 5, 6, 7, 8, 0x01, 1, 2, 3, 4, 5, 6, 7, 8, 0x00, 9, 9, 9, 9, 9, 9, 9, 9, 0x04, 0x0B, 0x53};
     CHECK(!BodyOnlyStoresParams(let, sizeof let));   // EX_Let into the actor
     const uint8_t cut[] = {0x64, 1, 2, 3, 0x53};

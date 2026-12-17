@@ -18,16 +18,16 @@ void LogInit() {
 }
 
 void Log(const char* fmt, ...) {
-    char line[1024];
-    va_list ap;
-    va_start(ap, fmt);
-    std::vsnprintf(line, sizeof line, fmt, ap);
-    va_end(ap);
     SYSTEMTIME t;
     GetLocalTime(&t);
     std::lock_guard<std::mutex> lock(g_mu);
     if (!g_file) return;
-    std::fprintf(g_file, "%02u:%02u:%02u.%03u %s\n", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, line);
+    std::fprintf(g_file, "%02u:%02u:%02u.%03u ", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
+    va_list ap;
+    va_start(ap, fmt);
+    std::vfprintf(g_file, fmt, ap);
+    va_end(ap);
+    std::fputc('\n', g_file);
     std::fflush(g_file);
 }
 

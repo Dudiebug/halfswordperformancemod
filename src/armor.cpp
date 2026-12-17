@@ -2,6 +2,7 @@
 #include "log.h"
 #include <algorithm>
 #include <cmath>
+#include <unordered_set>
 
 namespace hsp {
 using namespace ue;
@@ -10,6 +11,23 @@ namespace {
 constexpr float kArmorBoundsScale = 1.0f;
 struct TArrayRaw { UObject** data; int32_t num, max; };
 static_assert(sizeof(TArrayRaw) == 16, "TArray header");
+
+constexpr uint64_t kHashOffset = 1469598103934665603ULL;
+constexpr uint64_t kHashPrime = 1099511628211ULL;
+
+uint64_t WornKey(const TArrayRaw* worn) {
+    if (!worn) return 0;
+    if (!core::ValidArmorArray(worn->num, worn->max, worn->data != nullptr, 256))
+        return UINT64_MAX;
+    uint64_t key = kHashOffset;
+    auto add = [&](uint64_t value) {
+        key ^= value;
+        key *= kHashPrime;
+    };
+    add(static_cast<uint32_t>(worn->num));
+    for (int32_t i = 0; i < worn->num; ++i) add(reinterpret_cast<uintptr_t>(worn->data[i]));
+    return key;
+}
 
 bool Alive(UObject* o) { return o && !IsGarbage(o); }
 
@@ -34,7 +52,14 @@ bool SetBoundsScale(UObject* comp, float scale) {
 
 bool SetCastShadow(UObject* comp, bool on) {
     Call c(comp, "SetCastShadow");
-    return c.valid() && c.set<bool>("NewCastShadow", on).invoke();
+    bool value = false;
+    return c.valid() && c.set<bool>("NewCastShadow", on).invoke() && GetBool(comp, "CastShadow", value) && value == on;
+}
+
+bool SetRayTracing(UObject* comp, const std::string& parameter, bool on) {
+    Call c(comp, "SetVisibleInRayTracing");
+    bool value = false;
+    return c.valid() && c.set<bool>(parameter, on).invoke() && GetBool(comp, "bVisibleInRayTracing", value) && value == on;
 }
 
 bool Near(double a, double b) { return std::fabs(a - b) < 1e-3; }
@@ -50,13 +75,17 @@ constexpr const char* kFollower = "SK_Skeleton";
 bool ArmorFixes::Prepare() {
     if (prepared_ && willie_ && ObjectAt(willieIndex_) != reinterpret_cast<UObject*>(willie_)) {
         prepared_ = unusable_ = false;
+        ++generation_;
         pieces_.clear();
         farFighters_.clear();
         bodies_.clear();
         watched_.clear();
         hair_.clear();
+        vertexPaint_.clear();
         paintClass_ = nullptr;
         paintOk_ = false;
+        components_ = PreparedCall{};
+        paintTasks_ = PreparedCall{};
     }
     if (prepared_) return !unusable_;
     willie_ = FindClass("Willie_BP_C");
@@ -83,8 +112,9 @@ bool ArmorFixes::Prepare() {
     FProperty* parent = FindProperty(FindClass("SceneComponent"), "AttachParent");
     parentOffset_ = parent && PropertySize(parent) == 8 ? PropertyOffset(parent) : -1;
     // Willie_BP sets these while it changes a fighter's armour or cuts a part off, and checks them before it touches
-    // armour itself; this mod checks them too before it binds or lets go of a piece. Each one missing only drops itself.
+    // armour itself; this mod checks them too before it binds or lets go of a piece. A missing guard makes the state unknown.
     busyProps_.clear();
+    busyPropsComplete_ = true;
     std::string busyNames;
     for (const char* name : {"Dismemberment In Process", "Armor Swap In Process", "Setup Armor in Process"}) {
         FProperty* b = FindProperty(willie_, name);
@@ -92,6 +122,8 @@ bool ArmorFixes::Prepare() {
         if (ok) {
             // Through GetBoolValue, so a bitfield bool works too: kept as the property for each read.
             busyProps_.push_back(b);
+        } else {
+            busyPropsComplete_ = false;
         }
         busyNames += std::string(busyNames.empty() ? "" : ", ") + name + (ok ? "" : " MISSING");
     }
@@ -138,18 +170,40 @@ bool ArmorFixes::PieceAlive(UObject* piece, const Piece& rec) const {
     return piece && rec.index >= 0 && ObjectAt(rec.index) == piece && ClassOf(piece) == rec.cls && !IsGarbage(piece);
 }
 
-bool ArmorFixes::Busy(UObject* fighter) const {
-    for (FProperty* p : busyProps_) {
-        bool on = false;
-        if (GetBoolValue(p, reinterpret_cast<uint8_t*>(fighter) + PropertyOffset(p), on) && on) return true;
-    }
-    return false;
+bool ArmorFixes::OwnerAlive(const Piece& rec) const {
+    return rec.fighter && rec.fighterIndex >= 0 && ObjectAt(rec.fighterIndex) == rec.fighter &&
+           ClassOf(rec.fighter) == rec.fighterClass && !IsGarbage(rec.fighter);
 }
 
-std::vector<UObject*> ArmorFixes::Painting(UObject* fighter) {
-    if (paintCompOffset_ < 0) return {};
+bool ArmorFixes::OwnerMatches(const Piece& rec, UObject* fighter) const {
+    return rec.fighter == fighter && OwnerAlive(rec);
+}
+
+ArmorFixes::QueryState ArmorFixes::Busy(UObject* fighter) const {
+    if (!Alive(fighter) || busyProps_.empty() || !busyPropsComplete_) return QueryState::Unknown;
+    bool known = true;
+    for (FProperty* p : busyProps_) {
+        bool on = false;
+        if (!GetBoolValue(p, reinterpret_cast<uint8_t*>(fighter) + PropertyOffset(p), on)) {
+            known = false;
+            continue;
+        }
+        if (on) return QueryState::Busy;
+    }
+    return known ? QueryState::Idle : QueryState::Unknown;
+}
+
+ArmorFixes::PaintQuery ArmorFixes::Painting(UObject* fighter) {
+    PaintQuery result;
+    if (!Alive(fighter) || paintCompOffset_ < 0) {
+        ++paintUnknown_;
+        return result;
+    }
     UObject* comp = *reinterpret_cast<UObject* const*>(reinterpret_cast<const uint8_t*>(fighter) + paintCompOffset_);
-    if (!Alive(comp)) return {};
+    if (!Alive(comp)) {
+        ++paintUnknown_;
+        return result;
+    }
     if (ClassOf(comp) != paintClass_) {   // prepared once per class (the first fighter's, again after a level change)
         paintClass_ = ClassOf(comp);
         paintOk_ = false;
@@ -157,20 +211,39 @@ std::vector<UObject*> ArmorFixes::Painting(UObject* fighter) {
         UFunction* fn = paintTasks_.function();
         FProperty* ret = fn ? FindProperty(fn, "ReturnValue") : nullptr;
         FProperty* inner = ArrayInner(ret);
-        paintOk_ = paintTasks_.valid() && inner && PropertyType(inner) == "ObjectProperty" && PropertySize(inner) == 8;
+        paintOk_ = paintTasks_.valid() && inner && PropertySize(ret) == int32_t(sizeof(TArrayRaw)) &&
+                   PropertyArrayDim(ret) == 1 && PropertyType(inner) == "ObjectProperty" && PropertySize(inner) == 8;
         HSP_LOG("armour: vertex paint tasks' meshes %s", paintOk_ ? "readable (pieces being painted are left alone)" : "MISSING");
     }
-    if (!paintOk_ || !paintTasks_.invoke(comp)) return {};
-    const TArrayRaw a = paintTasks_.take<TArrayRaw>(0);
-    if (!a.data || a.num <= 0 || a.num > 4096) return {};
-    return std::vector<UObject*>(a.data, a.data + a.num);
+    if (!paintOk_) {
+        ++paintUnknown_;
+        return result;
+    }
+    {
+        auto outputs = paintTasks_.ScopedOutputs();
+        if (!paintTasks_.invoke(comp)) {
+            ++paintUnknown_;
+            return result;
+        }
+        const TArrayRaw a = paintTasks_.take<TArrayRaw>(0);
+        if (!core::ValidArmorArray(a.num, a.max, a.data != nullptr, 4096)) {
+            ++paintUnknown_;
+            return result;
+        }
+        if (a.num > 0) result.meshes.assign(a.data, a.data + a.num);
+        result.state = a.num > 0 ? QueryState::Busy : QueryState::Idle;
+    }
+    return result;
 }
 
 // A piece that left its body (cut off with a limb or the head, or dropped) stops following the body's pose.
-void ArmorFixes::LetGo(UObject* piece, Piece& rec) {
-    if (rec.scale > 0 && SetBoundsScale(piece, rec.scale)) rec.scale = 0;
-    SetLeader(piece, nullptr);
-    rec.leader = false;
+bool ArmorFixes::LetGo(UObject* piece, Piece& rec) {
+    const bool done = rec.Restore([&] { return SetLeader(piece, nullptr); },
+                                  [&](float scale) { return SetBoundsScale(piece, scale); },
+                                  [&] { return SetCastShadow(piece, true); },
+                                  [&] { return !rtParam_.empty() && SetRayTracing(piece, rtParam_, true); });
+    if (!done) ++restoreRetries_;
+    return done;
 }
 
 bool ArmorFixes::HairVisible(UObject* hair) const {
@@ -220,18 +293,18 @@ void ArmorFixes::FixPiece(UObject* piece, UObject* body, Piece& rec, bool wantSh
     // pose: it stays at the neck while the head flies (double heads). Off the body, leader pose is undone.
     const bool onBody = Parent(piece) == body;
     const bool wantLeader = active_ && s_.armorLeaderPose && (onBody || !rec.leader);
-    if (wantLeader && !rec.leader) {
+    if (wantLeader && (!rec.leader || rec.leaderBody != body)) {
         // Only a piece the game attached to the body itself (a cut-off limb's or a dropped piece's is left alone).
         if (onBody && SetLeader(piece, body)) {
             rec.leader = true;
+            rec.leaderBody = body;
         } else if (failures_ < 5) {
             ++failures_;
             HSP_LOG("armour: %s not on its fighter's body; left as the game set it up", ObjectName(piece).c_str());
         }
     } else if (!wantLeader && rec.leader) {
-        if (rec.scale > 0 && SetBoundsScale(piece, rec.scale)) rec.scale = 0;
-        SetLeader(piece, nullptr);
-        rec.leader = false;
+        if (SetLeader(piece, nullptr)) rec.leader = false;
+        else ++restoreRetries_;
     }
     // The game gives each piece 10x bounds (its own box at the body's root would miss a fighter lying down). Under
     // leader pose the piece's bounds come from the body's physics bodies, so they need no margin.
@@ -242,24 +315,34 @@ void ArmorFixes::FixPiece(UObject* piece, UObject* body, Piece& rec, bool wantSh
             const float was = *scale;
             if (SetBoundsScale(piece, kArmorBoundsScale)) rec.scale = was;
         }
-    } else if (!wantBounds && rec.scale > 0 && SetBoundsScale(piece, rec.scale)) {
-        rec.scale = 0;
+    } else if (!wantBounds && rec.scale > 0) {
+        if (SetBoundsScale(piece, rec.scale)) rec.scale = 0;
+        else ++restoreRetries_;
     }
     const bool wantOff = active_ && s_.shadowTrim && !wantShadow;
-    if (wantOff != rec.shadowOff && SetCastShadow(piece, !wantOff)) rec.shadowOff = wantOff;
+    if (wantOff && !rec.shadowOff) {
+        bool was = false;
+        if (GetBool(piece, "CastShadow", was) && was) {
+            if (SetCastShadow(piece, false)) {
+                rec.shadowOff = true;
+            }
+        }
+    } else if (!wantOff && rec.shadowOff) {
+        if (SetCastShadow(piece, true)) rec.shadowOff = false;
+        else ++restoreRetries_;
+    }
     // Out of hardware ray tracing: Lumen's reflections and GI skip the piece (its ray tracing geometry is rebuilt every
     // frame it moves). A piece the game already keeps out is left alone, so turning this on again restores only ours.
     if (rtParam_.empty()) return;
     const bool wantRtOff = active_ && !s_.armorRayTracing;
     if (wantRtOff && !rec.rtOff) {
         bool visible = false;
-        if (GetBool(piece, "bVisibleInRayTracing", visible) && visible) {
-            Call c(piece, "SetVisibleInRayTracing");
-            if (c.valid() && c.set<bool>(rtParam_, false).invoke()) rec.rtOff = true;
+        if (GetBool(piece, "bVisibleInRayTracing", visible) && visible && SetRayTracing(piece, rtParam_, false)) {
+            rec.rtOff = true;
         }
     } else if (!wantRtOff && rec.rtOff) {
-        Call c(piece, "SetVisibleInRayTracing");
-        if (c.valid() && c.set<bool>(rtParam_, true).invoke()) rec.rtOff = false;
+        if (SetRayTracing(piece, rtParam_, true)) rec.rtOff = false;
+        else ++restoreRetries_;
     }
 }
 
@@ -272,39 +355,72 @@ void ArmorFixes::FixBody(UObject* body, Body& rec) {
     const float* scale = Field<float>(body, "BoundsScale");
     if (want && tick && scale && *scale > kBodyBoundsScale) {   // also when the game set its 1000x again
         const float was = *scale;
-        if (rec.tick < 0) { rec.tick = *tick; *tick = 0; }
-        if (SetBoundsScale(body, kBodyBoundsScale) && rec.scale == 0) rec.scale = was;
+        const bool capturedTick = rec.tick < 0;
+        const int oldTick = capturedTick ? *tick : rec.tick;
+        if (capturedTick) *tick = 0;
+        if (SetBoundsScale(body, kBodyBoundsScale)) {
+            if (capturedTick) rec.tick = oldTick;
+            if (rec.scale == 0) rec.scale = was;
+        } else if (capturedTick) {
+            *tick = static_cast<uint8_t>(oldTick);
+            ++restoreRetries_;
+        }
     } else if (!want && (rec.scale > 0 || rec.tick >= 0)) {
         if (rec.scale > 0 && SetBoundsScale(body, rec.scale)) rec.scale = 0;
+        else if (rec.scale > 0) ++restoreRetries_;
         if (rec.scale == 0 && rec.tick >= 0 && tick) { *tick = uint8_t(rec.tick); rec.tick = -1; }
     }
 }
 
-// SK_Skeleton. Only when the mesh copies the body's pose the way armour does:
-// a CopyPose anim blueprint, attached to the body at its root with no offset. Anything else is logged and left alone.
 // Tight body bounds let the engine's update rate optimisation (URO) run: it is kept per actor and the 1000x bounds
 // pinned it to every frame. Once it skips frames, the head and the dismembered parts (ABP_CopyPose, copying the body
 // bone by bone) copy a pose that is out of date, and a dismembered corpse's head floats off its neck. So while the
 // body's bounds are this mod's, every skeletal mesh on the fighter updates every frame, as it did with the game's
-// bounds. Parts added later (dismemberment) are caught on the next pass. Put back when the bounds are.
-void ArmorFixes::FixUro(UObject* fighter, Body& rec) {
+// bounds. Equipment changes force a scan. Other additions are caught within four regular passes.
+void ArmorFixes::FixUro(UObject* fighter, Body& rec, bool immediate) {
     const bool want = active_ && s_.bodyBounds && uroOk_ && rec.scale > 0;
-    if (want) {
+    if (core::UroScanDue(want, immediate, rec.uroScanned, passes_, rec.uroRetryAt, rec.uroLastScan)) {
+        ++uroScans_;
         components_.put<UClass*>(0, skelClass_);
-        if (!components_.invoke(fighter)) return;
-        const TArrayRaw a = components_.take<TArrayRaw>(1);
-        if (!a.data || a.num <= 0 || a.num > 4096) return;
-        const std::vector<UObject*> meshes(a.data, a.data + a.num);
-        for (UObject* m : meshes) {
+        auto outputs = components_.ScopedOutputs();
+        const bool queried = components_.invoke(fighter);
+        const TArrayRaw a = queried ? components_.take<TArrayRaw>(1) : TArrayRaw{};
+        if (!queried || !core::ValidArmorArray(a.num, a.max, a.data != nullptr, 4096)) {
+            rec.uroScanned = false;
+            rec.uroRetryAt = passes_ + 4;
+            return;
+        }
+        // Direct property reads and writes never invoke game code or reuse the output buffer.
+        for (int32_t i = 0; i < a.num; ++i) {
+            UObject* m = a.data[i];
             bool on = false;
             if (!Alive(m) || !GetBool(m, "bEnableUpdateRateOptimizations", on) || !on) continue;
-            if (SetBool(m, "bEnableUpdateRateOptimizations", false)) rec.uro.emplace_back(m, ObjectIndex(m));
+            if (!SetBool(m, "bEnableUpdateRateOptimizations", false)) continue;
+            const auto key = std::make_pair(m, ObjectIndex(m));
+            if (std::find(rec.uro.begin(), rec.uro.end(), key) == rec.uro.end()) rec.uro.push_back(key);
         }
+        rec.uroScanned = true;
+        rec.uroLastScan = passes_;
+        rec.uroRetryAt = passes_;
         return;
     }
-    for (const auto& [m, index] : rec.uro)
-        if (ObjectAt(index) == m && Alive(m)) SetBool(m, "bEnableUpdateRateOptimizations", true);
-    rec.uro.clear();
+    if (want) {
+        ++uroScanSkips_;
+        return;
+    }
+    std::erase_if(rec.uro, [&](const auto& entry) {
+        const auto& [m, index] = entry;
+        if (ObjectAt(index) != m || !Alive(m)) return true;
+        bool on = false;
+        if (GetBool(m, "bEnableUpdateRateOptimizations", on) && on) return true;
+        if (SetBool(m, "bEnableUpdateRateOptimizations", true) &&
+            GetBool(m, "bEnableUpdateRateOptimizations", on) && on) return true;
+        ++restoreRetries_;
+        return false;
+    });
+    rec.uroScanned = false;
+    rec.uroLastScan = -4;
+    rec.uroRetryAt = 0;
 }
 
 void ArmorFixes::FixFollower(UObject* fighter, UObject* body, Body& rec) {
@@ -339,6 +455,60 @@ void ArmorFixes::FixFollower(UObject* fighter, UObject* body, Body& rec) {
                 socketOk ? "none" : socket ? NameToString(*socket).c_str() : "?", offsetOk ? "none" : "yes");
     }
     if (want && copyPose && parentOk && socketOk && offsetOk && SetLeader(m, body)) done = m;
+}
+
+void ArmorFixes::VertexPaint(UObject* fighter) {
+    if (!Alive(fighter)) return;
+    auto it = vertexPaint_.find(fighter);
+    if (it != vertexPaint_.end() &&
+        (ObjectAt(it->second.index) != fighter || ClassOf(fighter) != it->second.cls || IsGarbage(fighter))) {
+        vertexPaint_.erase(it);
+        it = vertexPaint_.end();
+    }
+
+    const bool wantDisabled = core::ArmorPaintOverrideWanted(active_, s_.vertexPaint);
+    if (wantDisabled) {
+        if (it != vertexPaint_.end()) {
+            bool disabled = false;
+            if (!GetBool(fighter, "Force Disable Vertex Paint", disabled) || !disabled) {
+                if (SetBool(fighter, "Force Disable Vertex Paint", true)) {
+                    bool readback = false;
+                    if (!GetBool(fighter, "Force Disable Vertex Paint", readback) || !readback) ++restoreRetries_;
+                }
+            }
+            return;
+        }
+        bool was = false;
+        if (!GetBool(fighter, "Force Disable Vertex Paint", was) || was) return;
+        if (!SetBool(fighter, "Force Disable Vertex Paint", true)) return;
+        bool disabled = false;
+        if (!GetBool(fighter, "Force Disable Vertex Paint", disabled) || !disabled) {
+            ++restoreRetries_;
+            // Keep ownership even when a readback is temporarily unavailable. The original value is known.
+        }
+        vertexPaint_[fighter] = VertexPaintRecord{was, ObjectIndex(fighter), ClassOf(fighter)};
+        return;
+    }
+    if (it != vertexPaint_.end()) {
+        if (RestoreVertexPaint(fighter, it->second)) vertexPaint_.erase(fighter);
+    }
+}
+
+bool ArmorFixes::RestoreVertexPaint(UObject* fighter, VertexPaintRecord& rec) {
+    if (!Alive(fighter) || ObjectAt(rec.index) != fighter || ClassOf(fighter) != rec.cls || IsGarbage(fighter)) return true;
+    bool disabled = false;
+    if (!GetBool(fighter, "Force Disable Vertex Paint", disabled)) { ++restoreRetries_; return false; }
+    if (disabled == rec.original) return true;
+    if (!SetBool(fighter, "Force Disable Vertex Paint", rec.original)) {
+        ++restoreRetries_;
+        return false;
+    }
+    bool restored = false;
+    if (!GetBool(fighter, "Force Disable Vertex Paint", restored) || restored != rec.original) {
+        ++restoreRetries_;
+        return false;
+    }
+    return true;
 }
 
 // Every 10 s, one fighter: where the game's bounds for the body and for one leader-pose piece sit. With armor_bounds=1
@@ -378,57 +548,75 @@ void ArmorFixes::LogBounds(UObject* fighter, UObject* body, UObject* piece) {
 
 void ArmorFixes::Pass(UObject* gameMode, const std::vector<UObject*>& fighters) {
     if (!Prepare()) return;
+    UClass* gameModeClass = Alive(gameMode) ? ClassOf(gameMode) : nullptr;
+    const int32_t gameModeIndex = Alive(gameMode) ? ObjectIndex(gameMode) : -1;
+    if (gameMode_ != gameMode || gameModeIndex_ != gameModeIndex || gameModeClass_ != gameModeClass) ++generation_;
+    gameMode_ = gameMode;
+    gameModeIndex_ = gameModeIndex;
+    gameModeClass_ = gameModeClass;
     FVector cam{};
     const bool haveCam = s_.shadowTrim && active_ && CameraLocation(gameMode, cam);
     std::unordered_map<UObject*, Piece> seen;
     std::unordered_map<UObject*, bool> far;
     std::unordered_map<UObject*, Body> bodies;
-    std::unordered_map<UObject*, std::vector<UObject*>> painting;   // fighter -> meshes its paint tasks are on now
-    std::unordered_map<UObject*, bool> busy;                         // fighter -> its armour is being changed now
+    std::unordered_map<UObject*, PaintQuery> painting; // fighter -> its vertex-paint task state
+    std::unordered_map<UObject*, QueryState> busy;     // fighter -> its armour-change state
+    std::unordered_set<UObject*> currentFighters;
     std::vector<Watched> watched;
     ArmorCounts n;
     bool logged = false;
-    auto isPainted = [&](UObject* w, UObject* piece) {
+    auto isPainted = [&](const PaintQuery& q, UObject* piece) {
+        return q.state == QueryState::Busy && std::find(q.meshes.begin(), q.meshes.end(), piece) != q.meshes.end();
+    };
+    auto paintFor = [&](UObject* w) -> PaintQuery& {
         auto it = painting.find(w);
-        return it != painting.end() && std::find(it->second.begin(), it->second.end(), piece) != it->second.end();
+        if (it == painting.end()) it = painting.emplace(w, Painting(w)).first;
+        return it->second;
     };
     for (UObject* w : fighters) {
         if (!Alive(w)) continue;
         ++n.fighters;
-        // The game's own switch, set again on every pass; turned on again in the menu, set back to the game's default.
-        if (!s_.vertexPaint) paintTouched_ = SetBool(w, "Force Disable Vertex Paint", true) || paintTouched_;
-        else if (paintTouched_) SetBool(w, "Force Disable Vertex Paint", false);
+        VertexPaint(w);
+        if (!vertexPaint_.empty()) currentFighters.insert(w);
         UObject* const* meshField = Field<UObject*>(w, "Mesh");
         UObject* body = meshField ? *meshField : nullptr;
         auto* worn = static_cast<TArrayRaw*>(FieldPtr(w, "Worn Armor"));
         watched.push_back({w, ObjectIndex(w), ClassOf(w), worn && worn->data ? worn->num : 0});
-        const bool changing = Busy(w);
+        const QueryState changing = Busy(w);
         busy[w] = changing;
-        if (changing) {
+        if (changing != QueryState::Idle) {
             // Willie_BP is in the middle of cutting a part off or changing armour: everything stays as it is until it
             // is done (the next pass looks again).
             ++busySkips_;
-            if (auto bt = bodies_.find(w); bt != bodies_.end()) bodies[w] = bt->second;
+            if (changing == QueryState::Unknown) ++busyUnknown_;
+            if (auto bt = bodies_.find(w); bt != bodies_.end()) bodies.emplace(w, std::move(bt->second));
             if (auto ft = farFighters_.find(w); ft != farFighters_.end()) far[w] = ft->second;
-            for (const auto& [piece, rec] : pieces_)
-                if (rec.fighter == w) seen[piece] = rec;
             continue;
         }
-        if (!Alive(body)) continue;
+        if (!Alive(body)) { painting[w].state = QueryState::Unknown; continue; }
         {
             auto bt = bodies_.find(w);
-            Body brec = bt == bodies_.end() || bt->second.mesh != body ? Body{} : bt->second;
+            const bool sameBody = bt != bodies_.end() && bt->second.mesh == body;
+            Body brec = sameBody ? std::move(bt->second) : Body{};
+            const uint64_t wornKey = WornKey(worn);
+            const bool immediateUro = !sameBody || brec.generation != generation_ || brec.wornKey != wornKey;
             brec.mesh = body;
+            brec.generation = generation_;
+            brec.wornKey = wornKey;
             FixBody(body, brec);
             FixFollower(w, body, brec);
-            FixUro(w, brec);
+            FixUro(w, brec, immediateUro);
             n.bodyBounds += brec.scale > 0;
             n.uroOff += int(brec.uro.size());
             n.headLeader += brec.follower != nullptr;
-            bodies[w] = brec;
+            bodies[w] = std::move(brec);
         }
         if (active_ && s_.helmetHair) HelmetHair(w);
-        if (!worn || !worn->data || worn->num <= 0 || worn->num > 256) continue;
+        const bool validWorn = worn && core::ValidArmorArray(worn->num, worn->max, worn->data != nullptr, 256);
+        if (!validWorn) {
+            painting[w].state = QueryState::Unknown;
+            continue;
+        }
 
         bool shadow = true;
         if (haveCam) {
@@ -441,9 +629,11 @@ void ArmorFixes::Pass(UObject* gameMode, const std::vector<UObject*>& fighters) 
             }
         }
         far[w] = !shadow;
-        painting[w] = Painting(w);
         // Copied first: a call below could run game code that changes the array.
-        const std::vector<UObject*> list(worn->data, worn->data + worn->num);
+        std::vector<UObject*> list;
+        if (worn->num > 0) list.assign(worn->data, worn->data + worn->num);
+        if (list.empty()) continue;
+        const PaintQuery& paint = paintFor(w);
         for (UObject* piece : list) {
             if (!Alive(piece) || seen.count(piece)) continue;
             auto it = pieces_.find(piece);
@@ -451,9 +641,11 @@ void ArmorFixes::Pass(UObject* gameMode, const std::vector<UObject*>& fighters) 
             Piece rec = known ? it->second : Piece{};
             if (!known) { rec.index = ObjectIndex(piece); rec.cls = ClassOf(piece); }
             rec.fighter = w;
-            if (isPainted(w, piece)) {
-                // A vertex paint task reads this piece's bones on a worker thread right now: its leader is not changed under it.
-                ++paintSkips_;
+            rec.fighterIndex = ObjectIndex(w);
+            rec.fighterClass = ClassOf(w);
+            if (!core::ArmorCanTouch(QueryState::Idle, paint.state, isPainted(paint, piece))) {
+                // A paint task may read this piece's bones on a worker thread, or its state is unavailable. Leave it alone.
+                if (paint.state == QueryState::Busy) ++paintSkips_;
             } else {
                 FixPiece(piece, body, rec, shadow);
             }
@@ -469,14 +661,47 @@ void ArmorFixes::Pass(UObject* gameMode, const std::vector<UObject*>& fighters) 
         }
     }
     // A piece no longer worn (cut off with its limb or head, or dropped) is let go of its body's pose. One that is gone
-    // (its slot holds something else) is dropped without being read.
+    // (its slot holds something else) is dropped without being read. Records with a failed restore stay here for retry.
     for (auto& [piece, rec] : pieces_) {
-        if (!rec.leader || seen.count(piece) || !PieceAlive(piece, rec)) continue;
-        if ((busy.count(rec.fighter) && busy[rec.fighter]) || isPainted(rec.fighter, piece)) {
-            seen[piece] = rec;   // its fighter's armour is being changed, or it is being painted: next pass
+        if (seen.count(piece) || !PieceAlive(piece, rec)) continue;
+        if (!rec.Owned()) continue;
+        if (!OwnerAlive(rec)) {
+            seen[piece] = rec;   // owner identity is gone: do not touch a piece while its task state is unknown
             continue;
         }
-        LetGo(piece, rec);
+        QueryState changing = QueryState::Unknown;
+        auto bit = busy.find(rec.fighter);
+        if (bit != busy.end()) changing = bit->second;
+        else {
+            changing = Busy(rec.fighter);
+            busy.emplace(rec.fighter, changing);
+        }
+        if (changing != QueryState::Idle) {
+            if (changing == QueryState::Unknown) ++busyUnknown_;
+            seen[piece] = rec;
+            continue;
+        }
+        PaintQuery& paint = paintFor(rec.fighter);
+        if (!core::ArmorCanTouch(changing, paint.state, isPainted(paint, piece))) {
+            seen[piece] = rec;
+            continue;
+        }
+        if (!LetGo(piece, rec)) seen[piece] = rec;
+    }
+    // Fighters can leave the shared enumeration for a pass while still being alive. Restore only records this mod owns;
+    // a new fighter is never forced to the game's default by an old global flag.
+    for (auto it = vertexPaint_.begin(); it != vertexPaint_.end();) {
+        UObject* fighter = it->first;
+        if (currentFighters.count(fighter)) {
+            ++it;
+            continue;
+        }
+        if (!fighter || it->second.index < 0 || ObjectAt(it->second.index) != fighter || ClassOf(fighter) != it->second.cls || IsGarbage(fighter)) {
+            it = vertexPaint_.erase(it);
+            continue;
+        }
+        if (RestoreVertexPaint(fighter, it->second)) it = vertexPaint_.erase(it);
+        else ++it;
     }
     if (!active_ || !s_.helmetHair) {
         for (const auto& [hair, rec] : hair_)
@@ -492,6 +717,11 @@ void ArmorFixes::Pass(UObject* gameMode, const std::vector<UObject*>& fighters) 
     n.busySkips = busySkips_;
     n.paintSkips = paintSkips_;
     n.fastLetGo = fastLetGo_;
+    n.busyUnknown = busyUnknown_;
+    n.paintUnknown = paintUnknown_;
+    n.restoreRetries = restoreRetries_;
+    n.uroScans = uroScans_;
+    n.uroScanSkips = uroScanSkips_;
     counts_ = n;
 }
 
@@ -507,22 +737,28 @@ void ArmorFixes::Frame() {
         UObject* w = ObjectAt(f.index);
         if (w != f.fighter || ClassOf(w) != f.cls || IsGarbage(w)) continue;
         const auto* worn = reinterpret_cast<const TArrayRaw*>(reinterpret_cast<const uint8_t*>(w) + wornOffset_);
-        const int32_t num = worn->data ? worn->num : 0;
+        if (!worn || !core::ValidArmorArray(worn->num, worn->max, worn->data != nullptr, 256))
+            continue;
+        const int32_t num = worn->num;
         const bool shorter = num < f.worn;
         f.worn = num;
-        if (!shorter || num < 0 || num > 256 || Busy(w)) continue;
+        if (!shorter || Busy(w) != QueryState::Idle) continue;
         // A piece left this fighter's Worn Armor since the last look: the ones following the body that are not in it
         // any more are let go now.
-        const std::vector<UObject*> list(worn->data, worn->data + num);
-        std::vector<UObject*> painted;
-        bool paintedRead = false;
+        std::vector<UObject*> list;
+        if (num > 0) list.assign(worn->data, worn->data + num);
+        const PaintQuery paint = Painting(w);
+        if (!core::ArmorCanTouch(QueryState::Idle, paint.state, false)) continue;
         for (auto& [piece, rec] : pieces_) {
-            if (rec.fighter != w || !rec.leader || std::find(list.begin(), list.end(), piece) != list.end()) continue;
+            if (!OwnerMatches(rec, w) || !rec.Owned() ||
+                std::find(list.begin(), list.end(), piece) != list.end())
+                continue;
             if (!PieceAlive(piece, rec)) continue;
-            if (!paintedRead) { painted = Painting(w); paintedRead = true; }
-            if (std::find(painted.begin(), painted.end(), piece) != painted.end()) continue;   // the pass tries again
-            LetGo(piece, rec);
-            ++fastLetGo_;
+            if (!core::ArmorCanTouch(QueryState::Idle, paint.state,
+                                     paint.state == QueryState::Busy &&
+                                         std::find(paint.meshes.begin(), paint.meshes.end(), piece) != paint.meshes.end()))
+                continue; // the pass tries again
+            if (LetGo(piece, rec)) ++fastLetGo_;
         }
     }
 }

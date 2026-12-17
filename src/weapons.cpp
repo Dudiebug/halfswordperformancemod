@@ -130,11 +130,13 @@ void WeaponFixes::Pass(UObject* gameMode) {
     if (!s_.idleWeapons || !active_) { if (!off_.empty()) WakeAll(); return; }   // turned off in the menu: every weapon ticks again
     if (!Prepare()) return;
     allActors_.put<UObject*>(0, gameMode).put<UClass*>(1, weapon_);
+    auto outputs = allActors_.ScopedOutputs();
     if (!allActors_.invoke(statics_)) return;
     const TArrayRaw found = allActors_.take<TArrayRaw>(2);
-    const std::vector<UObject*> weapons(found.data, found.data + (found.data && found.num > 0 ? found.num : 0));
+    if (found.num < 0 || found.num > found.max || found.num > 65536 || (found.num && !found.data)) return;
     WeaponCounts n;
-    for (UObject* w : weapons) {
+    for (int32_t i = 0; i < found.num; ++i) {
+        UObject* w = found.data[i];
         if (!Alive(w)) continue;
         ++n.weapons;
         if (std::any_of(off_.begin(), off_.end(), [&](const Off& o) { return o.obj == w; })) continue;

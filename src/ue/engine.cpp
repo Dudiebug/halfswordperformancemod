@@ -876,29 +876,75 @@ bool Call::invoke() {
     return ProcessEvent(target_, fn_, buf_.data());
 }
 
+void PreparedCall::OutputState::Release() noexcept {
+    if (!ran || !buf) return;
+    for (FProperty* p : owning) {
+        const int32_t offset = p ? PropertyOffset(p) : -1;
+        const int32_t size = p ? PropertySize(p) : 0, count = p ? PropertyArrayDim(p) : 0;
+        if (offset >= 0 && size > 0 && count > 0 && size_t(offset) + size_t(size) * size_t(count) <= buf->size())
+            ClearPropertyValue(p, buf->data() + offset);
+    }
+    ran = false;
+}
+
+PreparedCall::~PreparedCall() {
+    if (outputs_) outputs_->Deactivate();
+}
+
+PreparedCall::PreparedCall() = default;
+
+PreparedCall::PreparedCall(PreparedCall&& o) noexcept { *this = static_cast<PreparedCall&&>(o); }
+
 PreparedCall::PreparedCall(const UClass* cls, const std::string& name, std::initializer_list<const char*> params) {
     UFunction* fn = cls ? FindFunction(cls, name) : nullptr;
     if (!fn) { HSP_LOG("prepare: %s has no function %s", cls ? ObjectName(reinterpret_cast<const UObject*>(cls)).c_str() : "(null class)", name.c_str()); return; }
+    std::vector<FProperty*> owning;
     for (FProperty* p : Params(fn))
-        if ((PropertyFlags(p) & (kCPF_OutParm | kCPF_ReturnParm)) && !(PropertyFlags(p) & kCPF_NoDestructor)) owning_.push_back(p);
+        if ((PropertyFlags(p) & (kCPF_OutParm | kCPF_ReturnParm)) && !(PropertyFlags(p) & kCPF_NoDestructor)) owning.push_back(p);
+    std::vector<int32_t> offsets, sizes;
     for (const char* param : params) {
         FProperty* p = FindProperty(fn, param);
         if (!p || !(PropertyFlags(p) & kCPF_Parm)) { HSP_LOG("prepare: %s has no param %s", name.c_str(), param); return; }
-        off_.push_back(PropertyOffset(p));
-        size_.push_back(PropertySize(p) * PropertyArrayDim(p));
+        offsets.push_back(PropertyOffset(p));
+        sizes.push_back(PropertySize(p) * PropertyArrayDim(p));
     }
     cls_ = cls;
     fn_ = fn;
+    off_ = std::move(offsets);
+    size_ = std::move(sizes);
     buf_.assign(size_t(ParamsSize(fn)) + 16, 0);
+    if (!owning.empty()) {
+        outputs_ = std::make_shared<OutputState>();
+        outputs_->owning = std::move(owning);
+        outputs_->buf = &buf_;
+    }
 }
 
 PreparedCall& PreparedCall::operator=(PreparedCall&& o) noexcept {
     if (this == &o) return *this;
-    cls_ = o.cls_; fn_ = o.fn_; ran_ = o.ran_;
-    off_.swap(o.off_); size_.swap(o.size_); owning_.swap(o.owning_); buf_.swap(o.buf_);
-    o.cls_ = nullptr; o.fn_ = nullptr; o.ran_ = false;
-    o.off_.clear(); o.size_.clear(); o.owning_.clear(); o.buf_.clear();
+    // A normal caller has ended the old output scope before replacing this call, so ran is false. Clear once more
+    // while the old metadata is still attached, then make any old guard inert before the state is dropped.
+    if (outputs_) {
+        outputs_->Release();
+        outputs_->Deactivate();
+    }
+    cls_ = o.cls_;
+    fn_ = o.fn_;
+    off_.swap(o.off_);
+    size_.swap(o.size_);
+    buf_.swap(o.buf_);
+    outputs_ = std::move(o.outputs_);
+    if (outputs_) outputs_->buf = &buf_;
+    o.cls_ = nullptr;
+    o.fn_ = nullptr;
+    o.off_.clear();
+    o.size_.clear();
+    o.buf_.clear();
     return *this;
+}
+
+core::OwnedOutputs<PreparedCall::OutputState> PreparedCall::ScopedOutputs() {
+    return core::OwnedOutputs(outputs_);
 }
 
 void* PreparedCall::slot(size_t i, size_t size) {
@@ -906,8 +952,8 @@ void* PreparedCall::slot(size_t i, size_t size) {
 }
 
 const void* PreparedCall::slot(size_t i, size_t size) const {
-    if (!fn_ || i >= off_.size()) return nullptr;
-    if (size_t(size_[i]) != size || size_t(off_[i]) + size > buf_.size()) {
+    if (!valid() || i >= off_.size()) return nullptr;
+    if (size_t(size_[i]) != size || off_[i] < 0 || size_t(off_[i]) + size > buf_.size()) {
         static int logged = 0;
         if (logged++ < 8) HSP_LOG("prepare: %s param #%zu is %d bytes, accessed as %zu", ObjectName(reinterpret_cast<UObject*>(fn_)).c_str(), i, size_[i], size);
         return nullptr;
@@ -916,10 +962,10 @@ const void* PreparedCall::slot(size_t i, size_t size) const {
 }
 
 bool PreparedCall::invoke(UObject* target) {
-    if (!fn_ || !target || !IsA(target, cls_)) return false;
-    if (ran_) for (FProperty* p : owning_) ClearPropertyValue(p, buf_.data() + PropertyOffset(p));
+    if (!valid() || !target || !IsA(target, cls_)) return false;
+    if (outputs_) outputs_->Release();
     if (!ProcessEvent(target, fn_, buf_.data())) return false;
-    ran_ = true;
+    if (outputs_) outputs_->ran = true;
     return true;
 }
 

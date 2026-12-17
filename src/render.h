@@ -21,6 +21,7 @@
 // cellar, lord's hall and tavern maps) are look changes, off unless asked for.
 #pragma once
 #include "core/perf_core.h"
+#include "core/render_scan.h"
 #include "ue/engine.h"
 #include <cstdint>
 #include <string>
@@ -29,7 +30,18 @@
 
 namespace hsp {
 
-struct RenderCounts { int skinCacheMb = 0; int invisible = 0; int decals = 0; };
+struct RenderCounts {
+    int skinCacheMb = 0;
+    int invisible = 0;
+    int decals = 0;
+    // Cumulative work counters. They make the adaptive scans visible in the perf line without changing Pass's API.
+    uint64_t decalEnumerations = 0;
+    uint64_t decalBackoffSkips = 0;
+    uint64_t materialCalls = 0;
+    uint64_t materialNameCalls = 0;
+    uint64_t materialCacheHits = 0;
+    uint64_t materialSwaps = 0;
+};
 
 class RenderFixes {
 public:
@@ -40,9 +52,44 @@ public:
     RenderCounts Counts() const { return counts_; }
 
 private:
+    using Identity = core::render_scan::Identity<ue::UObject*, ue::UClass*>;
+
     // A mesh this mod changed: its shadow and ray tracing as they were.
-    struct Mesh { int32_t index = -1; ue::UClass* cls = nullptr; bool shadow = false, rt = false; };
-    struct Decal { int32_t index = -1; ue::UClass* cls = nullptr; };
+    struct Mesh {
+        int32_t index = -1;
+        ue::UClass* cls = nullptr;
+        Identity owner;
+        bool shadow = false, rt = false;
+    };
+    struct Decal {
+        int32_t index = -1;
+        ue::UClass* cls = nullptr;
+        uint64_t seen = 0;
+        float originalFade = 0.0f;
+    };
+
+    struct MaterialSlot {
+        // chain[0] is the slot's material, followed by MaterialInstance parents.
+        std::vector<Identity> chain;
+        std::string name;
+        bool invisible = false;
+        uint64_t classified = 0;
+    };
+    struct MaterialCache {
+        Identity component;
+        int32_t count = -1;
+        std::vector<MaterialSlot> slots;
+        bool allInvisible = false;
+        bool namesReady = false;
+        uint64_t checkedPass = 0;
+    };
+
+    struct FighterSeen {
+        Identity identity;
+        uint64_t seen = 0;
+        int age = 0;
+    };
+
     bool Prepare();
     void SkinCache(ue::UObject* gameMode, Console console);
     void Cvars(ue::UObject* gameMode, Console console);
@@ -51,10 +98,17 @@ private:
     static constexpr int kNone = -0x7fffffff;
     struct CvarRule { const char* cvar; int original = kNone; bool read = false, readable = false; int set = kNone; int logs = 0; };
     void Apply(CvarRule& r, bool want, int value, ue::UObject* gameMode, Console console);
-    void Invisible(const std::vector<ue::UObject*>& fighters);
+    void Invisible();
     void Decals(const std::vector<ue::UObject*>& fighters);
     std::vector<ue::UObject*> Components(ue::UObject* actor, ue::UClass* cls);
     bool AllInvisible(ue::UObject* comp, std::string* names);
+    Identity Identify(ue::UObject* object) const;
+    bool Valid(const Identity& identity) const;
+    bool Same(const Identity& a, const Identity& b) const;
+    bool ReadMaterialSlot(ue::UObject* material, MaterialSlot& slot);
+    bool MaterialSlotSame(ue::UObject* material, const MaterialSlot& slot) const;
+    void RestoreDecal(ue::UObject* decal, const Decal& record);
+    void ResetDecals();
     void Restore(ue::UObject* comp, const Mesh& m);
     void LogFighter(ue::UObject* fighter, const std::vector<ue::UObject*>& meshes);
     bool Same(ue::UObject* o, int32_t index, ue::UClass* cls) const;
@@ -73,13 +127,18 @@ private:
     // Skin cache: the game's limit as first read (-1 = not read yet), the card's video memory, what the mod set.
     int skinOriginal_ = -1, skinTarget_ = 0, skinMode_ = -1, skinLogs_ = 0;
     std::unordered_map<ue::UObject*, Mesh> meshes_;           // meshes this mod changed
-    std::unordered_map<ue::UObject*, int> fightersSeen_;      // fighter -> passes it has been seen on
-    std::unordered_map<ue::UObject*, Decal> decals_;          // decals this mod gave a fade size (rebuilt every pass)
+    std::unordered_map<ue::UObject*, FighterSeen> fightersSeen_; // fighters awaiting their settled/fallback component scan
+    std::unordered_map<ue::UObject*, MaterialCache> materialCache_;
+    std::unordered_map<ue::UObject*, Decal> decals_;          // decals this mod gave a fade size
+    Identity decalWorld_;
+    bool decalForceScan_ = true;
+    core::render_scan::EmptyScanBackoff decalBackoff_;
+    uint64_t renderPass_ = 0;
     std::vector<ue::UClass*> loggedClasses_;   // fighter classes already described in the log (the hub mannequin, fighters)
     RenderCounts counts_;
     CvarRule shadowCache_{"r.Shadow.CacheWholeSceneShadows"}, hwrt_{"r.Lumen.HardwareRayTracing"},
         probe_{"r.Lumen.ScreenProbeGather.DownsampleFactor"}, clouds_{"r.VolumetricCloud"};
-    ue::PreparedCall levelName_;   // GameplayStatics.GetCurrentLevelName (its FString released by the engine on the next call)
+    ue::PreparedCall levelName_;   // GameplayStatics.GetCurrentLevelName (its FString is released after use)
     bool levelNameTried_ = false;
 };
 

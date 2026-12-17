@@ -98,7 +98,7 @@ void FrameEndFix::Frame(bool want, bool drain) {
     if (!looked_) Find();
     if (gaveUp_) return;
     const int target = !want ? 0 : (drain && walk_) ? 2 : exit_ ? 1 : 0;
-    if (target == now_) return;
+    if (!target && !now_) return;
     if (g_inDrain.load(std::memory_order_relaxed)) return;   // the next tick
     const uint64_t drainAddr = reinterpret_cast<uint64_t>(&Drain);
     // What is there now must be what this mod left (or the game's): anything else is another mod's and stays.
@@ -117,6 +117,8 @@ void FrameEndFix::Frame(bool want, bool drain) {
         mode_ = "changed by another mod";
         return;
     }
+    // Scheduling and the benchmark depend on the fix still being installed, even without a settings change.
+    if (target == now_) return;
     // Back to the game's bytes first, then the wanted fix over them.
     if (now_ == 2 || (now_ == 1 && walk_)) { if (walk_) Write(game_, walk_, sizeof game_); }
     else if (now_ == 1) Write(fe::kGame, exit_, fe::kSize);

@@ -53,25 +53,20 @@ int SkinTarget(int vramMb, int original) {
     return want > original ? want : original;
 }
 
-std::string MaterialName(UObject* m) { return m ? ObjectName(m) : "none"; }
-
-// Invisible_Mat itself, or an instance of it (a dynamic instance the game made from it), up to 4 parents deep.
-bool IsInvisible(UObject* m) {
-    for (int i = 0; m && i < 5; ++i) {
-        if (ObjectName(m) == kInvisible) return true;
-        UObject* const* parent = Field<UObject*>(m, "Parent");
-        m = parent ? *parent : nullptr;
-    }
-    return false;
-}
 }  // namespace
 
 bool RenderFixes::Prepare() {
     if (prepared_ && willie_ && ObjectAt(willieIndex_) != reinterpret_cast<UObject*>(willie_)) {
         prepared_ = unusable_ = false;
+        for (auto& [mesh, record] : meshes_)
+            if (Same(mesh, record.index, record.cls)) Restore(mesh, record);
         meshes_.clear();
+        materialCache_.clear();
         fightersSeen_.clear();
-        decals_.clear();
+        ResetDecals();
+        decalWorld_ = {};
+        decalForceScan_ = true;
+        decalBackoff_.Reset();
         loggedClasses_.clear();
     }
     if (prepared_) return !unusable_;
@@ -106,15 +101,37 @@ bool RenderFixes::Prepare() {
 }
 
 std::vector<UObject*> RenderFixes::Components(UObject* actor, UClass* cls) {
+    if (!actor || !cls) return {};
     components_.put<UClass*>(0, cls);
-    if (!components_.invoke(actor)) return {};
-    const TArrayRaw a = components_.take<TArrayRaw>(1);
-    if (!a.data || a.num <= 0 || a.num > 4096) return {};
-    return std::vector<UObject*>(a.data, a.data + a.num);
+    {
+        auto outputs = components_.ScopedOutputs();
+        if (!components_.invoke(actor)) return {};
+        const TArrayRaw a = components_.take<TArrayRaw>(1);
+        if (!a.data || a.num <= 0 || a.num > a.max || a.num > 4096) return {};
+        return std::vector<UObject*>(a.data, a.data + a.num);
+    }
 }
 
 bool RenderFixes::Same(UObject* o, int32_t index, UClass* cls) const {
-    return ObjectAt(index) == o && ClassOf(o) == cls && !IsGarbage(o);
+    return o && index >= 0 && ObjectAt(index) == o && ClassOf(o) == cls && !IsGarbage(o);
+}
+
+RenderFixes::Identity RenderFixes::Identify(UObject* object) const {
+    Identity identity;
+    if (!Alive(object)) return identity;
+    identity.object = object;
+    identity.index = ObjectIndex(object);
+    identity.cls = ClassOf(object);
+    return identity;
+}
+
+bool RenderFixes::Valid(const Identity& identity) const {
+    return identity.object && identity.index >= 0 && ObjectAt(identity.index) == identity.object && !IsGarbage(identity.object) &&
+           ClassOf(identity.object) == identity.cls;
+}
+
+bool RenderFixes::Same(const Identity& a, const Identity& b) const {
+    return core::render_scan::SameIdentity(a, b) && Valid(a);
 }
 
 // Skin cache: read once, raised while on, put back when off. Read again every pass: if something set it back (a
@@ -189,10 +206,13 @@ bool RenderFixes::IndoorMap(UObject* gameMode) {
     UObject* cdo = gs ? DefaultObject(reinterpret_cast<UClass*>(gs)) : nullptr;
     if (!levelName_.valid() || !cdo) return false;
     levelName_.put<UObject*>(0, gameMode).put<bool>(1, true);
-    if (!levelName_.invoke(cdo)) return false;
-    const FStringArg name = levelName_.take<FStringArg>(2);
-    const std::string level = ReadFString(&name);
-    return level == "Map_Arena_Cellar" || level == "Map_Arena_LordsHall" || level == "Map_Hub_Tavern_Frank";
+    {
+        auto outputs = levelName_.ScopedOutputs();
+        if (!levelName_.invoke(cdo)) return false;
+        const FStringArg name = levelName_.take<FStringArg>(2);
+        const std::string level = ReadFString(&name);
+        return level == "Map_Arena_Cellar" || level == "Map_Arena_LordsHall" || level == "Map_Hub_Tavern_Frank";
+    }
 }
 
 void RenderFixes::Cvars(UObject* gameMode, Console console) {
@@ -202,23 +222,134 @@ void RenderFixes::Cvars(UObject* gameMode, Console console) {
     Apply(clouds_, active_ && !s_.indoorClouds && IndoorMap(gameMode), 0, gameMode, console);
 }
 
+bool RenderFixes::ReadMaterialSlot(UObject* material, MaterialSlot& slot) {
+    slot = {};
+    slot.classified = renderPass_;
+    if (!material) return true;
+    UObject* current = material;
+    for (int i = 0; current && i < 5; ++i) {
+        const Identity identity = Identify(current);
+        if (!identity.object || identity.index < 0 || !identity.cls) return false;
+        slot.chain.push_back(identity);
+        const std::string name = ObjectName(current);
+        ++counts_.materialNameCalls;
+        if (i == 0) slot.name = name;
+        if (name == kInvisible) {
+            slot.invisible = true;
+            break;
+        }
+        UObject* const* parent = Field<UObject*>(current, "Parent");
+        current = parent ? *parent : nullptr;
+    }
+    return true;
+}
+
+bool RenderFixes::MaterialSlotSame(UObject* material, const MaterialSlot& slot) const {
+    if (!material) return slot.chain.empty();
+    if (slot.chain.empty() || slot.chain.front().object != material) return false;
+    UObject* current = material;
+    for (size_t i = 0; i < slot.chain.size(); ++i) {
+        const Identity& identity = slot.chain[i];
+        if (!identity.object || identity.object != current || !Valid(identity)) return false;
+        if (slot.invisible && i + 1 == slot.chain.size()) return true;
+        UObject* const* parent = Field<UObject*>(current, "Parent");
+        current = parent ? *parent : nullptr;
+        if (i + 1 == slot.chain.size()) return current == nullptr;
+    }
+    return false;
+}
+
 bool RenderFixes::AllInvisible(UObject* comp, std::string* names) {
+    const Identity component = Identify(comp);
+    auto found = materialCache_.find(comp);
+    if (found != materialCache_.end() && Same(found->second.component, component) && found->second.checkedPass == renderPass_ &&
+        (!names || found->second.namesReady)) {
+        if (names) {
+            for (const MaterialSlot& slot : found->second.slots) {
+                if (!names->empty()) *names += ',';
+                *names += slot.name.empty() ? "none" : slot.name;
+            }
+        }
+        ++counts_.materialCacheHits;
+        return found->second.allInvisible;
+    }
     Call n(comp, "GetNumMaterials");
     const int32_t count = n.valid() && n.invoke() ? n.get<int32_t>("ReturnValue") : 0;
     if (count <= 0 || count > 64) return false;
+
+    const bool cacheValid = found != materialCache_.end() && Same(found->second.component, component) && found->second.count == count;
+    MaterialCache& cache = cacheValid ? found->second : materialCache_[comp];
+    if (!cacheValid) {
+        cache = {};
+        cache.component = component;
+        cache.count = count;
+    }
+
     bool all = true;
+    bool changed = !cacheValid;
     for (int32_t i = 0; i < count; ++i) {
         Call m(comp, "GetMaterial");
-        UObject* mat = m.valid() && m.set<int32_t>("ElementIndex", i).invoke() ? m.get<UObject*>("ReturnValue") : nullptr;
-        if (names) *names += (i ? "," : "") + MaterialName(mat);
-        if (!IsInvisible(mat)) { all = false; if (!names) break; }
+        ++counts_.materialCalls;
+        const bool callOk = m.valid() && m.set<int32_t>("ElementIndex", i).invoke();
+        UObject* mat = callOk ? m.get<UObject*>("ReturnValue") : nullptr;
+        if (names) {
+            if (!names->empty()) *names += ',';
+        }
+
+        MaterialSlot slot;
+        const bool oldSlot = cacheValid && size_t(i) < cache.slots.size();
+        const bool sameSlot = oldSlot && MaterialSlotSame(mat, cache.slots[size_t(i)]);
+        if (!oldSlot || !core::render_scan::ReuseClassification(sameSlot, cache.slots[size_t(i)].classified, renderPass_)) {
+            changed = true;
+            if (oldSlot && !sameSlot) {
+                ++counts_.materialSwaps;
+            }
+            if (!callOk || !ReadMaterialSlot(mat, slot)) {
+                if (names) *names += "none";
+                materialCache_.erase(comp);
+                return false;
+            }
+            if (size_t(i) < cache.slots.size()) cache.slots[size_t(i)] = std::move(slot);
+            else cache.slots.push_back(std::move(slot));
+        }
+        const MaterialSlot& cachedSlot = cache.slots[size_t(i)];
+        if (names) *names += cachedSlot.name.empty() ? "none" : cachedSlot.name;
+        if (!cachedSlot.invisible) {
+            all = false;
+            if (!names) {
+                break;
+            }
+        }
     }
+
+    if (size_t(count) < cache.slots.size()) cache.slots.resize(size_t(count));
+    cache.allInvisible = all;
+    cache.namesReady = names != nullptr;
+    cache.checkedPass = renderPass_;
+    if (!changed) ++counts_.materialCacheHits;
     return all;
 }
+
 
 void RenderFixes::Restore(UObject* comp, const Mesh& m) {
     if (m.shadow) Call(comp, "SetCastShadow").set<bool>("NewCastShadow", true).invoke();
     if (m.rt && !rtParam_.empty()) Call(comp, "SetVisibleInRayTracing").set<bool>(rtParam_, true).invoke();
+}
+
+void RenderFixes::RestoreDecal(UObject* decal, const Decal& record) {
+    if (!Same(decal, record.index, record.cls)) return;
+    const float* fade = Field<float>(decal, "FadeScreenSize");
+    // A game or another mod may have changed the value after we set it. Leave that value alone rather than undoing an
+    // external choice when this fix is toggled or the level is unloaded.
+    if (fade && *fade == kDecalFade)
+        Call(decal, "SetFadeScreenSize").set<float>("NewFadeScreenSize", record.originalFade).invoke();
+}
+
+void RenderFixes::ResetDecals() {
+    for (auto& [decal, record] : decals_) RestoreDecal(decal, record);
+    decals_.clear();
+    decalForceScan_ = true;
+    decalBackoff_.Reset();
 }
 
 // Once per fighter class (up to kLoggedClasses): every mesh with what it draws, so the owner's log shows what the fix found.
@@ -238,36 +369,56 @@ void RenderFixes::LogFighter(UObject* fighter, const std::vector<UObject*>& mesh
     HSP_LOG("render: %s has %zu meshes", ObjectName(fighter).c_str(), meshes.size());
 }
 
-void RenderFixes::Invisible(const std::vector<UObject*>& fighters) {
+void RenderFixes::Invisible() {
     const bool want = active_ && s_.invisibleMeshes && meshesOk_;
     // The ones changed before: put back when off, or when the mesh draws something again.
     for (auto it = meshes_.begin(); it != meshes_.end();) {
         UObject* c = it->first;
-        if (!Same(c, it->second.index, it->second.cls)) { it = meshes_.erase(it); continue; }
-        if (!want || !AllInvisible(c, nullptr)) { Restore(c, it->second); it = meshes_.erase(it); continue; }
+        const Mesh& record = it->second;
+        const auto owner = fightersSeen_.find(record.owner.object);
+        const bool ownerPresent = owner != fightersSeen_.end() && Same(owner->second.identity, record.owner);
+        if (!Same(c, record.index, record.cls)) {
+            materialCache_.erase(c);
+            it = meshes_.erase(it);
+            continue;
+        }
+        if (!want || !ownerPresent || !AllInvisible(c, nullptr)) {
+            if (ownerPresent) owner->second.age = 0;
+            Restore(c, record);
+            materialCache_.erase(c);
+            it = meshes_.erase(it);
+            continue;
+        }
         ++it;
     }
-    if (!want) { fightersSeen_.clear(); counts_.invisible = 0; return; }
-    // A fighter is looked at once, kSettlePasses after it first shows up, when the game has set up its meshes.
-    std::unordered_map<UObject*, int> seen;
-    for (UObject* f : fighters) {
-        auto it = fightersSeen_.find(f);
-        int& passes = seen[f];
-        passes = it == fightersSeen_.end() ? 1 : it->second + (it->second <= kSettlePasses);
-        if (passes != kSettlePasses) continue;
+    if (!want) {
+        for (auto& [_, watch] : fightersSeen_) watch.age = 0;
+        materialCache_.clear();
+        counts_.invisible = 0;
+        return;
+    }
+
+    // Keep the original setup delay. A material swap schedules one more full scan after it settles.
+    for (auto& [f, watch] : fightersSeen_) {
+        const Identity& identity = watch.identity;
+        if (watch.age >= kSettlePasses || ++watch.age < kSettlePasses) continue;
+        if (!Valid(identity)) continue;
         const std::vector<UObject*> meshes = Components(f, meshClass_);
         if (loggedClasses_.size() < kLoggedClasses &&
             std::find(loggedClasses_.begin(), loggedClasses_.end(), ClassOf(f)) == loggedClasses_.end())
             LogFighter(f, meshes);
         const auto* worn = static_cast<TArrayRaw*>(FieldPtr(f, "Worn Armor"));
-        const std::vector<UObject*> armour = worn && worn->data && worn->num > 0 && worn->num <= 256
+        const std::vector<UObject*> armour = worn && worn->data && worn->num > 0 && worn->num <= worn->max && worn->num <= 256
                                                  ? std::vector<UObject*>(worn->data, worn->data + worn->num) : std::vector<UObject*>{};
         for (UObject* c : meshes) {
             if (!Alive(c) || meshes_.count(c)) continue;
             if (std::find(armour.begin(), armour.end(), c) != armour.end()) continue;   // armour is the armour fixes' own
             const bool drawn = (Flag(c, "bVisible") && !Flag(c, "bHiddenInGame")) || Flag(c, "bCastHiddenShadow");
             if (!drawn || !AllInvisible(c, nullptr)) continue;
-            Mesh m{ObjectIndex(c), ClassOf(c)};
+            Mesh m;
+            m.index = ObjectIndex(c);
+            m.cls = ClassOf(c);
+            m.owner = identity;
             if (Flag(c, "CastShadow") && Call(c, "SetCastShadow").set<bool>("NewCastShadow", false).invoke()) m.shadow = true;
             if (!rtParam_.empty() && Flag(c, "bVisibleInRayTracing") && Call(c, "SetVisibleInRayTracing").set<bool>(rtParam_, false).invoke())
                 m.rt = true;
@@ -277,38 +428,78 @@ void RenderFixes::Invisible(const std::vector<UObject*>& fighters) {
             meshes_[c] = m;
         }
     }
-    fightersSeen_.swap(seen);
+    for (auto it = materialCache_.begin(); it != materialCache_.end();) {
+        if (meshes_.find(it->first) == meshes_.end()) it = materialCache_.erase(it);
+        else ++it;
+    }
     counts_.invisible = int(meshes_.size());
 }
 
 void RenderFixes::Decals(const std::vector<UObject*>& fighters) {
     const bool want = active_ && s_.decalFade && decalsOk_;
     if (!want) {
-        for (auto& [d, rec] : decals_)
-            if (Same(d, rec.index, rec.cls)) Call(d, "SetFadeScreenSize").set<float>("NewFadeScreenSize", 0.0f).invoke();
-        decals_.clear();
+        ResetDecals();
         counts_.decals = 0;
         return;
     }
-    std::unordered_map<UObject*, Decal> now;
+
+    // A tracked decal is checked every pass. Only a proven empty scan can defer the next walk.
+    if (!decalBackoff_.Due(decalForceScan_ || !decals_.empty())) {
+        ++counts_.decalBackoffSkips;
+        return;
+    }
+    decalForceScan_ = false;
     for (UObject* f : fighters) {
+        if (!Alive(f)) continue;
+        ++counts_.decalEnumerations;
         for (UObject* d : Components(f, decalClass_)) {
             if (!Alive(d)) continue;
-            if (decals_.count(d)) { now[d] = decals_[d]; continue; }
             const float* fade = Field<float>(d, "FadeScreenSize");
-            if (!fade || *fade != 0.0f) continue;   // only the game's never-fading wound decals
-            if (Call(d, "SetFadeScreenSize").set<float>("NewFadeScreenSize", kDecalFade).invoke()) now[d] = Decal{ObjectIndex(d), ClassOf(d)};
+            if (!fade) continue;
+            auto old = decals_.find(d);
+            if (old != decals_.end() && Same(d, old->second.index, old->second.cls) && *fade == kDecalFade) {
+                old->second.seen = renderPass_;
+                continue;
+            }
+            if (*fade != 0.0f) continue;
+            if (Call(d, "SetFadeScreenSize").set<float>("NewFadeScreenSize", kDecalFade).invoke())
+                decals_[d] = {ObjectIndex(d), ClassOf(d), renderPass_, 0.0f};
         }
     }
-    decals_.swap(now);
+    for (auto it = decals_.begin(); it != decals_.end();) {
+        if (it->second.seen == renderPass_) { ++it; continue; }
+        RestoreDecal(it->first, it->second);
+        it = decals_.erase(it);
+    }
+    decalBackoff_.Result(decals_.size());
     counts_.decals = int(decals_.size());
 }
 
 void RenderFixes::Pass(UObject* gameMode, Console console, const std::vector<UObject*>& fighters) {
+    ++renderPass_;
     SkinCache(gameMode, console);
     Cvars(gameMode, console);
     if (!Prepare()) return;
-    Invisible(fighters);
+    const Identity world = Identify(gameMode);
+    if (world.object && !Same(decalWorld_, world)) {
+        ResetDecals();
+        fightersSeen_.clear();
+        materialCache_.clear();
+        decalWorld_ = world;
+    }
+    // Share one persistent roster between mesh and decal discovery, including when either is disabled.
+    for (UObject* f : fighters) {
+        const auto identity = Identify(f);
+        if (!identity.object) continue;
+        auto& watch = fightersSeen_[f];
+        if (!Same(watch.identity, identity)) {
+            watch = {identity};
+            decalForceScan_ = true;
+        }
+        watch.seen = renderPass_;
+    }
+    std::erase_if(fightersSeen_, [&](const auto& entry) { return entry.second.seen != renderPass_; });
+    Invisible();
     Decals(fighters);
 }
 

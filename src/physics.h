@@ -3,7 +3,7 @@
 // Island groups: Chaos solves each island (bodies joined by contacts or constraints) on its own, so how many workers
 // share them changes nothing in the answer. The game ships the engine minimum of 50 bodies / 50 constraints per worker;
 // a fighter is about 25 bodies, so a fight of 8 rarely gets more than one or two workers. The two console variables
-// (ECVF_Default, not cheats) are set lower while this is on and back to 50 when it is off.
+// (ECVF_Default, not cheats) are set lower while this is on and each returns to its captured game value when it is off.
 //
 // Thread scheduling (thread_scheduling): settings that only change which thread runs work, and when. Animation update,
 // evaluation, interpolation and physics blending on worker threads (the engine keeps an Anim Blueprint that is not
@@ -28,6 +28,7 @@
 // so it takes effect on the next level load. Not the same result: per-tick forces land on the next fixed step.
 #pragma once
 #include "core/perf_core.h"
+#include "core/scheduling.h"
 #include "ue/engine.h"
 #include <cstdint>
 #include <string>
@@ -37,19 +38,19 @@ namespace hsp {
 
 struct PhysicsCounts { int islandMin = 0; bool scheduling = false; int spheres = 0; };
 
-// The value the game itself runs a console variable this mod sets with (the islands' 50, or what the scheduling ones
-// read before the mod first set them). False: not one of them, or not read yet.
+// The observed value of a console variable before this mod changed it. False if unavailable.
 bool GameCvarValue(const std::string& cvar, int& out);
 // A console variable's current value (KismetSystemLibrary.GetConsoleVariableIntValue).
 bool ReadConsoleInt(const std::string& cvar, int& out);
-
 class PhysicsFixes {
 public:
     explicit PhysicsFixes(const core::Settings& s) : s_(s) {}   // s is read on every pass: the menu changes it live
     // console: runs a console command (world context = the game mode).
     using Console = void (*)(ue::UObject* worldContext, const char* command);
     // frameEndFix: the end-of-frame crash fix is in place (the scheduling values that feed that loop wait for it).
-    void Pass(ue::UObject* gameMode, Console console, const std::vector<ue::UObject*>& fighters, bool frameEndFix);
+    // benchmarking: leave island and scheduling CVars to Bench while its pinned window is active.
+    void Pass(ue::UObject* gameMode, Console console, const std::vector<ue::UObject*>& fighters, bool frameEndFix,
+              bool benchmarking = false);
     void SetActive(bool on) { active_ = on; }   // false: everything put back on the next pass (the A/B key)
     PhysicsCounts Counts() const { return counts_; }
 
@@ -68,7 +69,6 @@ private:
     ue::UClass* willie_ = nullptr;
     int32_t willieIndex_ = -1;
     ue::UObject* statics_ = nullptr;
-    int islandsSet_ = 0;   // the value this mod last set (0 = never touched)
     bool schedulingOn_ = false;   // the scheduling values are the mod's (false: the game's own)
     // fixed_physics_step: the settings object's values before this mod changed them (read once).
     int fixedRead_ = 0;           // 0 not read, 1 read, -1 not in this build

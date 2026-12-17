@@ -53,8 +53,9 @@ Works on Half Sword 0.6.1.5 (Steam's default branch) and on the 0.7 open beta, w
   pass. `frame_end_fix=0` in `HSPerf.ini` turns it off; `frame_end_drain=0` keeps only the older, smaller fix (the
   loop's end check).
 - **Optional: no blood or dent painting.** Off by default (blood stays); this is the game's own switch.
-- **Frame time counters** on a key, and a performance line in `HSPerf.log` that also splits the CPU time between the
-  game, render and RHI threads, and says when the frame is waiting on the GPU (or a frame cap) instead.
+- **Frame times** on a key. `HSPerf.log` shows average, median, p95, p99 and worst frame times. Match the window
+  number on the `perf`, `work` and `cpu` lines to compare scans and thread time for the same stretch of play.
+  The CPU sampler runs in the background and reports how late it sampled. It skips incomplete intervals.
 - **Blueprint profiler** (ported from HSMMod's): records which Blueprints and engine calls take the frame time.
 
 It works together with Half Sword Multiplayer (HSMMod), HS Enhancer, UE4SS and ReShade.
@@ -77,7 +78,7 @@ To uninstall, delete `winhttp.dll`. You can also delete `HSPerf.ini` and `HSPerf
 |---|---|
 | F9 | Settings menu (during a fight) |
 | F10 | Frame time counters on or off |
-| Ctrl + F9 | Armour, weapon, corpse, blood, physics, render and joint fixes off or on, to compare with the stock game |
+| Ctrl + F9 | Switch fixes off or on for comparison, including the empty tick shortcut and the vertex paint override |
 | Ctrl + Shift + F9 | Blueprint profiler: starts recording; press again to stop |
 | Ctrl + Alt + F9 | Scheduling bench: tries thread settings against the ones in use during a fight (about 2 min) |
 
@@ -106,10 +107,18 @@ Open the `.json` in [ui.perfetto.dev](https://ui.perfetto.dev) or `chrome://trac
 
 Ctrl + Alt + F9 during a fight with 2 or more fighters tries engine settings that only change which threads do the
 work and in what order (physics island groups, animation on worker threads, task priority), never what is computed.
-The ones the mod already uses are measured the other way round, against the game's own value.
-Each runs in 3 s windows that alternate with the settings in use, twice over; windows with a level load or fewer than
-2 fighters are run again in the next fight. When it finishes (or on Ctrl + Alt + F9 again) every setting is put back
-and `HSPerf.log` gets one line per setting: its average frame time next to the settings in use.
+Leave fixes on for the test. Parallel animation evaluation requires the frame-end fix to be installed.
+Parallel physics blending also requires `parallel_blend_physics=1`. The log lists skipped settings.
+
+The bench pairs each setting with the current configuration twice, in opposite orders. Each window lasts
+3 seconds and leaves out the first half-second. A long stall or fewer than two fighters restarts the pair.
+Loading a new level, changing settings or losing the frame-end fix stops the run. A failed console write or
+a changed value also stops the run. Press Ctrl + Alt + F9 again to stop early.
+
+The bench checks which values it still owns before restoring them. Look in `HSPerf.log` for the average
+frame times and the number of completed pairs. For a full comparison, wait for ongoing armour and paint
+jobs to finish after Ctrl + F9. The optional fixed physics step takes effect on the next level load.
+For a repeatable comparison, keep the camera, fighter count, equipment and graphics settings the same.
 
 ## Settings (`HSPerf.ini`)
 
@@ -153,7 +162,7 @@ A file from an older version is updated on the first start: the settings whose d
 | `skip_empty_gamemode_tick` | 1 | Skips the game mode's per-frame Blueprint when it is empty in the running game version (about a microsecond a frame) |
 | `menu_key` | F9 | The settings menu key; with Ctrl the compare switch, with Ctrl + Shift the profiler (`none` for no key) |
 | `overlay_key` | F10 | The counters key (`none` for no key) |
-| `log_seconds` | 10 | A performance line in `HSPerf.log` every N seconds (0 = never) |
+| `log_seconds` | 10 | Log frame, work and CPU windows every N seconds. Set to 0 to stop collecting these windows. Hitch and diagnostic messages still appear. |
 
 ## Building
 

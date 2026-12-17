@@ -2,8 +2,10 @@
 // Objects, functions and properties are resolved by name at runtime, so the mod needs no generated SDK
 // and tolerates Blueprint layout changes; only core engine layouts are fixed per supported build.
 #pragma once
+#include "core/owned_outputs.h"
 #include <cstdint>
 #include <initializer_list>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -152,19 +154,29 @@ private:
 // construction (FindFunction/FindProperty walk names; Call repeats that on every use), so a call is a few stores and one
 // ProcessEvent. Parameters are addressed by their index in the constructor's list; put/take require the exact
 // reflected size (so a float/double or FVector3f/FVector mix-up reads nothing instead of garbage). The one buffer is
-// reused across calls: an out or return value that owns memory (TArray, FString inside a struct) is released through
-// the engine's own ClearValue before the next call writes it. Prepare against the target's own class (overrides
-// resolve there); invoke refuses a target that is not of that class. Re-prepare after a level change.
+// reused across calls: an out or return value that owns memory (TArray, FString inside a struct) is released by the
+// ScopedOutputs guard at the end of its use scope, and before a valid reuse. Prepare against the target's own class
+// (overrides resolve there); invoke refuses a target that is not of that class. Re-prepare after a level change.
 class PreparedCall {
+    struct OutputState {
+        std::vector<FProperty*> owning;   // out/return parameters that need a destructor
+        std::vector<uint8_t>* buf = nullptr;
+        bool ran = false;
+        void Release() noexcept;
+        void Deactivate() noexcept { buf = nullptr; }
+    };
 public:
-    PreparedCall() = default;
+    PreparedCall();
     PreparedCall(const UClass* cls, const std::string& function, std::initializer_list<const char*> params);
-    // Move-only: a copy would share engine-owned output values. A moved-from call is invalid. Whatever an owning
-    // output still holds when the call is replaced or destroyed is left to leak (the function may be unloaded by then).
+    ~PreparedCall();
+    // Move-only: a copy would share engine-owned output values. A moved-from call is invalid. A ScopedOutputs guard
+    // releases engine-owned values while this call's reflection metadata is valid; the call itself never relies on a
+    // global or destructor-time engine callback.
     PreparedCall(const PreparedCall&) = delete;
     PreparedCall& operator=(const PreparedCall&) = delete;
-    PreparedCall(PreparedCall&& o) noexcept { *this = static_cast<PreparedCall&&>(o); }
+    PreparedCall(PreparedCall&& o) noexcept;
     PreparedCall& operator=(PreparedCall&& o) noexcept;
+    [[nodiscard]] core::OwnedOutputs<OutputState> ScopedOutputs();   // scope must cover invoke and take
     bool valid() const { return fn_ != nullptr; }
     template <class T> PreparedCall& put(size_t i, const T& v) { if (void* p = slot(i, sizeof(T))) *static_cast<T*>(p) = v; return *this; }
     template <class T> T take(size_t i) const { T v{}; if (const void* p = slot(i, sizeof(T))) v = *static_cast<const T*>(p); return v; }
@@ -176,9 +188,8 @@ private:
     const UClass* cls_ = nullptr;
     UFunction* fn_ = nullptr;
     std::vector<int32_t> off_, size_;
-    std::vector<FProperty*> owning_;   // out/return parameters that need a destructor
-    bool ran_ = false;
     std::vector<uint8_t> buf_;
+    std::shared_ptr<OutputState> outputs_;   // allocated only for out/return parameters with destructors
 };
 
 FName MakeName(const std::string& s);   // via KismetStringLibrary.Conv_StringToName (game thread only)

@@ -13,6 +13,7 @@
 // with the actor's (only when it was on and the tone is 0) and back on first when the corpse wakes. Its physics bodies
 // and the body's own physics are untouched.
 #pragma once
+#include "core/corpse_membership.h"
 #include "core/perf_core.h"
 #include "ue/engine.h"
 #include <cstdint>
@@ -48,6 +49,10 @@ private:
     bool Settled(ue::UObject* f, Snapshot& snap, std::string& why);   // why: what keeps it awake
     bool Awake(ue::UObject* f, const Off& o);
     bool StillEnough(ue::UObject* f, Snapshot& snap, std::string& why);   // corpse_still_speed: awake bodies slow enough
+    core::CorpseIdentity Identity(const Off& o) const { return {o.obj, o.index, o.cls}; }
+    bool Sleeping(ue::UObject* f, ue::UClass* cls) const;
+    void AddSleeping(const Off& o);
+    void SyncSleepingIndex();
     void Wake(Off& o, ue::UObject* f);
     void PauseDriver(Off& o, ue::UObject* f);
     void ResumeDriver(Off& o, ue::UObject* f);
@@ -67,6 +72,7 @@ private:
     bool BodyAwake(ue::UObject* mesh);
     ue::PreparedCall velocity_;           // PrimitiveComponent.GetPhysicsLinearVelocity (corpse_still_speed)
     std::vector<Off> off_;
+    core::CorpseMembership sleeping_;
     std::unordered_map<ue::UObject*, Snapshot> watch_;   // dead fighters not asleep yet, rebuilt every pass
     CorpseCounts counts_;
     int logged_ = 0;   // "still ticking" lines this level (capped)

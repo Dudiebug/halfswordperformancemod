@@ -26,10 +26,7 @@ std::string Narrow(const wchar_t* w) {
 bool Has(const std::string& s, const char* part) { return s.find(part) != std::string::npos; }
 }  // namespace
 
-std::string ThreadTimes::Line(double frameMs) {
-    FILETIME nowFt;
-    GetSystemTimeAsFileTime(&nowFt);
-    const uint64_t wall = Ticks(nowFt);
+std::string ThreadTimes::Line(core::CpuRequest request, double sampledMs) {
     const DWORD pid = GetCurrentProcessId();
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
     if (snap == INVALID_HANDLE_VALUE) return "";
@@ -58,14 +55,16 @@ std::string ThreadTimes::Line(double frameMs) {
     CloseHandle(snap);
 
     std::string out;
-    if (lastWall_ && frameMs > 0 && wall > lastWall_) {
+    const double wallMs = window_.Advance(request, sampledMs);
+    if (wallMs > 0) {
+        const double frameMs = request.frameMs;
         double game = 0, render = 0, rhi = 0, other = 0, top = 0;
         std::string topName;
         for (const auto& [tid, t] : now) {
             auto it = last_.find(tid);
             // A thread started since the last line: all of its time is in this interval.
             const double ms = double(t.cpu - (it != last_.end() && it->second.cpu <= t.cpu ? it->second.cpu : 0)) / 1e4;
-            if (tid == game_) game += ms;
+            if (tid == request.gameThread) game += ms;
             else if (Has(t.name, "RenderThread")) render += ms;
             else if (Has(t.name, "RHIThread")) rhi += ms;
             else {
@@ -73,17 +72,16 @@ std::string ThreadTimes::Line(double frameMs) {
                 if (ms > top) { top = ms; topName = t.name.empty() ? "thread " + std::to_string(tid) : t.name; }
             }
         }
-        const double wallMs = double(wall - lastWall_) / 1e4;
         const double f = wallMs / frameMs;   // frames in the interval
         const double busiest = std::max(game, std::max(render, rhi)) / wallMs;
-        char buf[256];
-        std::snprintf(buf, sizeof buf, " | cpu ms a frame: game %.1f (idle %.1f), render %.1f, rhi %.1f, other %.1f (most: %s %.1f); busiest %.0f%%%s",
+        char buf[384];
+        std::snprintf(buf, sizeof buf, "cpu: window %llu fixes %s, sampled %.0f ms (%.0f ms late), avg %.1f ms | cpu ms a frame: game %.1f (idle %.1f), render %.1f, rhi %.1f, other %.1f (most: %s %.1f); busiest %.0f%%%s",
+                      (unsigned long long)request.id, request.active ? "on" : "OFF", wallMs, sampledMs - request.endMs, frameMs,
                       game / f, std::max(0.0, frameMs - game / f), render / f, rhi / f, other / f, topName.empty() ? "none" : topName.c_str(),
                       top / f, busiest * 100, busiest < 0.85 ? " (no thread is flat out: they wait on each other, the GPU or a frame cap)" : "");
         out = buf;
     }
     last_.swap(now);
-    lastWall_ = wall;
     return out;
 }
 

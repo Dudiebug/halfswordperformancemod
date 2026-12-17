@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -293,14 +294,21 @@ public:
         for (double m : ms_) sum += m;
         return sum / double(ms_.size());
     }
-    // The frame time 99% of frames stayed under (nearest rank).
-    double P99() const {
-        if (ms_.empty()) return 0;
-        std::vector<double> v = ms_;
-        const size_t k = std::min(v.size() - 1, size_t(double(v.size()) * 0.99));
-        std::nth_element(v.begin(), v.begin() + std::ptrdiff_t(k), v.end());
-        return v[k];
+    struct Distribution { double median, p95, p99; };
+    // Frame order is irrelevant after a window closes. Partition the existing storage without copying it.
+    Distribution Percentiles() {
+        const size_t n = ms_.size();
+        if (!n) return {};
+        const auto mid = ms_.begin() + std::ptrdiff_t(n / 2);
+        const auto high = ms_.end() - 1 - std::ptrdiff_t(n / 20);    // ceil(0.95 * n) - 1
+        const auto tail = ms_.end() - 1 - std::ptrdiff_t(n / 100);  // ceil(0.99 * n) - 1
+        std::nth_element(ms_.begin(), mid, ms_.end());
+        const double median = n % 2 ? *mid : (*mid + *std::max_element(ms_.begin(), mid)) / 2;
+        if (high > mid) std::nth_element(mid + 1, high, ms_.end());
+        if (tail > high) std::nth_element(high + 1, tail, ms_.end());
+        return {median, *high, *tail};
     }
+    double P99() { return Percentiles().p99; }
     double Max() const { return ms_.empty() ? 0 : *std::max_element(ms_.begin(), ms_.end()); }
     void Reset() { ms_.clear(); }
 private:

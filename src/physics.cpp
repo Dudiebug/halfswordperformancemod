@@ -13,25 +13,43 @@ using namespace ue;
 namespace {
 constexpr size_t kLoggedClasses = 3;   // the one-time fighter log: the hub mannequin and the fight's fighter classes
 constexpr int kGameIslandMin = 50;   // the exe's default for both MinBodiesPerWorker and MinConstraintsPerWorker
+constexpr const char* kIslandCvars[] = {
+    "p.Chaos.Solver.IslandGroups.MinBodiesPerWorker",
+    "p.Chaos.Solver.IslandGroups.MinConstraintsPerWorker"};
 struct TArrayRaw { UObject** data; int32_t num, max; };
 static_assert(sizeof(TArrayRaw) == 16, "TArray header");
 
-// needsFrameEnd: set only while the end-of-frame crash fix is in place. blend: only with parallel_blend_physics too.
-struct SchedulingValue { const char* cvar; int value; bool needsFrameEnd; bool blend; };
+struct SchedulingValue { const char* cvar; int value; };
 constexpr SchedulingValue kScheduling[] = {
-    {"p.Chaos.Solver.IslandGroups.WorkerMultiplier", 2, false, false},
-    {"TaskGraph.UseDynamicPrioritization", 1, false, false},
-    {"a.ParallelAnimUpdate", 1, false, false},
-    {"a.ParallelAnimEvaluation", 1, true, false},
-    {"a.ParallelAnimInterpolation", 1, false, false},
-    {"a.ParallelBlendPhysics", 1, true, true},
-    {"tick.HiPriSkinnedMeshes", 1, false, false},
+    {"p.Chaos.Solver.IslandGroups.WorkerMultiplier", 2},
+    {"TaskGraph.UseDynamicPrioritization", 1},
+    {"a.ParallelAnimUpdate", 1},
+    {"a.ParallelAnimEvaluation", 1},
+    {"a.ParallelAnimInterpolation", 1},
+    {"a.ParallelBlendPhysics", 1},
+    {"tick.HiPriSkinnedMeshes", 1},
 };
 constexpr int kSchedulingCount = int(sizeof kScheduling / sizeof kScheduling[0]);
-int g_original[kSchedulingCount];
-bool g_readable[kSchedulingCount];
-bool g_originalsRead = false;
-bool g_mine[kSchedulingCount];   // this mod's value is the one in place
+ConsoleOverride g_islands[2], g_scheduling[kSchedulingCount];
+
+void ApplyValue(UObject* gameMode, PhysicsFixes::Console console, const char* name, ConsoleOverride& state,
+                bool enabled, int value) {
+    if (!console) return;
+    const auto result = state.Apply(enabled, value, [&](int& out) { return ReadConsoleInt(name, out); },
+        [&](int target) {
+            char cmd[128];
+            std::snprintf(cmd, sizeof cmd, "%s %d", name, target);
+            console(gameMode, cmd);
+        });
+    if (result == ConsoleOverride::Changed)
+        HSP_LOG("physics: %s %d (original %d)", name, state.expected, state.original);
+    else if (result == ConsoleOverride::Edited)
+        HSP_LOG("physics: leaving %s at the externally selected value %d", name, state.expected);
+    else if (result == ConsoleOverride::Unconfirmed) {
+        static int warnings = 0;
+        if (warnings++ < 12) HSP_LOG("physics: could not verify %s, will retry", name);
+    }
+}
 
 bool Alive(UObject* o) { return o && !IsGarbage(o); }
 
@@ -118,12 +136,10 @@ bool ReadConsoleInt(const std::string& cvar, int& out) {
 }
 
 bool GameCvarValue(const std::string& cvar, int& out) {
-    if (cvar == "p.Chaos.Solver.IslandGroups.MinBodiesPerWorker" || cvar == "p.Chaos.Solver.IslandGroups.MinConstraintsPerWorker") {
-        out = kGameIslandMin;
-        return true;
-    }
-    for (int i = 0; g_originalsRead && i < kSchedulingCount; ++i)
-        if (g_readable[i] && cvar == kScheduling[i].cvar) { out = g_original[i]; return true; }
+    for (int i = 0; i < 2; ++i)
+        if (cvar == kIslandCvars[i] && g_islands[i].captured) { out = g_islands[i].original; return true; }
+    for (int i = 0; i < kSchedulingCount; ++i)
+        if (cvar == kScheduling[i].cvar && g_scheduling[i].captured) { out = g_scheduling[i].original; return true; }
     return false;
 }
 
@@ -144,47 +160,17 @@ bool PhysicsFixes::Prepare() {
 }
 
 void PhysicsFixes::Islands(UObject* gameMode, Console console) {
-    const int want = s_.physicsIslands && active_ ? s_.islandMinPerWorker : kGameIslandMin;
-    if (want == islandsSet_ || (islandsSet_ == 0 && want == kGameIslandMin)) return;
-    char cmd[96];
-    std::snprintf(cmd, sizeof cmd, "p.Chaos.Solver.IslandGroups.MinBodiesPerWorker %d", want);
-    console(gameMode, cmd);
-    std::snprintf(cmd, sizeof cmd, "p.Chaos.Solver.IslandGroups.MinConstraintsPerWorker %d", want);
-    console(gameMode, cmd);
-    HSP_LOG("physics: island groups split from %d bodies / constraints per worker%s", want, want == kGameIslandMin ? " (the game's own)" : "");
-    islandsSet_ = want;
+    for (int i = 0; i < 2; ++i)
+        ApplyValue(gameMode, console, kIslandCvars[i], g_islands[i], active_ && s_.physicsIslands, s_.islandMinPerWorker);
 }
 
 void PhysicsFixes::Scheduling(UObject* gameMode, Console console, bool frameEndFix) {
-    if (!g_originalsRead) {
-        if (!FindObject("KismetSystemLibrary", "Class")) return;   // not loaded yet: the next pass reads them
-        std::string seen;
-        for (int i = 0; i < kSchedulingCount; ++i) {
-            g_readable[i] = ReadConsoleInt(kScheduling[i].cvar, g_original[i]);
-            seen += std::string(seen.empty() ? "" : ", ") + kScheduling[i].cvar + " " + (g_readable[i] ? std::to_string(g_original[i]) : "not readable");
-        }
-        g_originalsRead = true;
-        HSP_LOG("physics: the game's scheduling values: %s", seen.c_str());
-    }
-    const bool on = s_.threadScheduling && active_;
-    std::string changed, held;
+    schedulingOn_ = active_ && s_.threadScheduling;
     for (int i = 0; i < kSchedulingCount; ++i) {
         const SchedulingValue& v = kScheduling[i];
-        if (!g_readable[i] || g_original[i] == v.value) continue;
-        bool want = on;
-        if (want && v.needsFrameEnd && !frameEndFix) { want = false; held += std::string(held.empty() ? "" : ", ") + v.cvar + " (frame end fix not in place)"; }
-        if (want && v.blend && !s_.parallelBlendPhysics) { want = false; held += std::string(held.empty() ? "" : ", ") + v.cvar + " (parallel_blend_physics=0)"; }
-        if (want == g_mine[i]) continue;
-        char cmd[96];
-        std::snprintf(cmd, sizeof cmd, "%s %d", v.cvar, want ? v.value : g_original[i]);
-        console(gameMode, cmd);
-        g_mine[i] = want;
-        changed += std::string(changed.empty() ? "" : ", ") + cmd;
+        const bool enabled = schedulingOn_ && SchedulingEligible(v.cvar, frameEndFix, s_.parallelBlendPhysics);
+        ApplyValue(gameMode, console, v.cvar, g_scheduling[i], enabled, v.value);
     }
-    if (!changed.empty() || on != schedulingOn_)
-        HSP_LOG("physics: thread scheduling %s (%s)%s%s", on ? "on" : "back to the game's own", changed.empty() ? "nothing to change" : changed.c_str(),
-                held.empty() ? "" : "; left as the game has them: ", held.c_str());
-    schedulingOn_ = on;
 }
 
 void PhysicsFixes::FixedStep() {
@@ -308,15 +294,17 @@ void PhysicsFixes::SpheresBack() {
     sphereFighters_.clear();
 }
 
-void PhysicsFixes::Pass(UObject* gameMode, Console console, const std::vector<UObject*>& fighters, bool frameEndFix) {
+void PhysicsFixes::Pass(UObject* gameMode, Console console, const std::vector<UObject*>& fighters, bool frameEndFix, bool benchmarking) {
     if (!threadingLogged_) { LogSolverThreading(); threadingLogged_ = true; }
-    Islands(gameMode, console);
-    Scheduling(gameMode, console, frameEndFix);
+    if (!benchmarking) {
+        Islands(gameMode, console);
+        Scheduling(gameMode, console, frameEndFix);
+    }
     FixedStep();
     if (active_ && s_.markerSpheres) Spheres(fighters);
     else if (!spheres_.empty() || !sphereFighters_.empty()) SpheresBack();
     counts_.spheres = int(spheres_.size());
-    counts_.islandMin = islandsSet_ ? islandsSet_ : kGameIslandMin;
+    counts_.islandMin = g_islands[0].captured ? g_islands[0].expected : kGameIslandMin;
     counts_.scheduling = schedulingOn_;
     if (loggedClasses_.size() >= kLoggedClasses || !Prepare()) return;
     for (size_t i = 0; i < fighters.size() && loggedClasses_.size() < kLoggedClasses; ++i) {

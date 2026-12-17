@@ -117,6 +117,7 @@ bool CorpseFixes::Prepare() {
     if (prepared_ && willie_ && ObjectAt(willieIndex_) != reinterpret_cast<UObject*>(willie_)) {
         prepared_ = unusable_ = false;
         off_.clear();
+        sleeping_.Clear();
         watch_.clear();
         logged_ = 0;
         passes_ = 0;
@@ -176,6 +177,27 @@ bool CorpseFixes::Awake(UObject* f, const Off& o) {
                (Alive(driver) && Fastest(velocity_, driver, o.driverBones) >= 2 * o.speed);
     if (BodyAwake(body)) return true;
     return Alive(driver) && BodyAwake(driver);
+}
+
+bool CorpseFixes::Sleeping(UObject* f, UClass* cls) const {
+    const int32_t index = ObjectIndex(f);
+    if (!sleeping_.UsesIndex())
+        return std::any_of(off_.begin(), off_.end(), [&](const Off& o) { return o.obj == f && o.index == index && o.cls == cls; });
+    return sleeping_.Contains({f, index, cls});
+}
+
+void CorpseFixes::AddSleeping(const Off& o) {
+    if (off_.size() < core::CorpseMembership::kIndexThreshold) return;
+    if (!sleeping_.UsesIndex()) {
+        sleeping_.Rebuild(off_.begin(), off_.end(), [&](const Off& value) { return Identity(value); });
+        return;
+    }
+    sleeping_.Add(Identity(o));
+}
+
+void CorpseFixes::SyncSleepingIndex() {
+    if (!sleeping_.UsesIndex() && off_.size() < core::CorpseMembership::kIndexThreshold) return;
+    sleeping_.Rebuild(off_.begin(), off_.end(), [&](const Off& value) { return Identity(value); });
 }
 
 // The engine still calls a body awake: with corpse_still_speed, still enough when every simulated body of the body
@@ -268,7 +290,10 @@ UObject* CorpseFixes::Resolve(const Off& o) const {
 }
 
 void CorpseFixes::Frame() {
+    // The membership index is only a Pass() discovery aid. Keep resolving each
+    // sleeping corpse and running its wake test on every frame.
     if (off_.empty()) return;
+    const std::size_t oldSize = off_.size();
     off_.erase(std::remove_if(off_.begin(), off_.end(), [&](Off& o) {
         UObject* f = Resolve(o);
         if (!f) return true;
@@ -282,12 +307,14 @@ void CorpseFixes::Frame() {
         Wake(o, f);
         return true;
     }), off_.end());
+    if (off_.size() != oldSize) SyncSleepingIndex();
 }
 
 void CorpseFixes::WakeAll() {
     for (Off& o : off_)
         if (UObject* f = Resolve(o)) Wake(o, f);
     off_.clear();
+    sleeping_.Clear();
     watch_.clear();
 }
 
@@ -329,8 +356,8 @@ void CorpseFixes::Pass(const std::vector<UObject*>& fighters) {
         bool ded = false;
         if (!GetBool(f, "DED", ded) || !ded) continue;
         ++n.dead;
-        if (std::any_of(off_.begin(), off_.end(), [&](const Off& o) { return o.obj == f; })) continue;
         UClass* cls = ClassOf(f);
+        if (Sleeping(f, cls)) continue;
         auto it = watch_.find(f);
         Snapshot snap = it == watch_.end() ? Snapshot{} : it->second;
         std::string why;
@@ -357,6 +384,7 @@ void CorpseFixes::Pass(const std::vector<UObject*>& fighters) {
         }
         if (!Call(f, "SetActorTickEnabled").set<bool>("bEnabled", false).invoke()) continue;
         off_.push_back({f, ObjectIndex(f), cls, nullptr, 0, {}, {}, passes_, false});
+        AddSleeping(off_.back());
         if (snap.byspeed) {
             Off& o = off_.back();
             o.speed = s_.corpseStillSpeed;
